@@ -1,0 +1,40 @@
+runtime:
+  backend: auto            # auto | tpu | cuda | mlx | mps | cpu
+  dtype: auto              # auto -> per §7.2 table
+  size_buckets: [512, 1024, 2048]
+  slice_batch: 8
+  compile_cache_dir: ~/.cache/twotower/xla
+model:
+  backbone: vit_base_patch16_dinov3.lvd1689m   # verify name in installed timm
+  inject_layers: [4, 8]
+  heads: 12
+  tau_init: 0.1
+  R_max: 4864              # (N + 3) * R0 for N=16, H1=256, p=16
+  num_classes: 3           # e.g. pore, inclusion, surface deviation
+heads:
+  retrieval_layer: final   # final | prefix (R-HD-2)
+prior:
+  mode: nominal            # nominal | self
+  n_views: 16
+  view_kind: projection    # projection (180/N) | shell (360/N)
+  H1: 256
+  mu_nominal: 1.0
+  max_icp_rms_mm: 0.1
+intensity:
+  windows: [[0.5, 1.0], [1.0, 0.5], [1.2, 1.0]]     # physical units [center, width]; set per material
+ingest:
+  resample_mm: 0.5
+  max_backtrack_mm: 0.05
+stage2: {threshold: 0.5, min_slices: 2, margin_mm: 2.0, retrieval_anomaly_threshold: null}   # null = channel off
+stage3: {match_radius_px: 2.0, min_match_fraction: 0.6, canny_sigma: 1.0}
+train:
+  lr_adapter: 1.0e-4
+  lr_refiner: 3.0e-4
+  weight_decay: 0.05
+  warmup_steps: 500
+  lambda_cls: 1.0
+  lambda_ref: 1.0
+  seeds: [0, 1, 2]
+  max_prefix_cache_gb: 50
+baseline: {bank_size: 100000}
+legal: {dinov3_reviewed: false}

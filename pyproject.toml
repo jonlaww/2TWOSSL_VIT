@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "twotower"
+version = "0.1.0"
+description = "Two-Tower Self-Supervised ViT for Target-Conditioned Volumetric Identification & Metrology"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "torch>=2.5.0",
+    "timm>=1.0.9",
+    "safetensors>=0.4.5",
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+    "scikit-image>=0.24.0",
+    "trimesh>=4.4.0",
+    "pyyaml>=6.0.1",
+    "pydantic>=2.8.0",
+]
+
+[project.optional-dependencies]
+# TorchTPU: install from the google-pytorch/torch_tpu repository per its own instructions.
+# The package name below is unverified; confirm it before relying on `pip install .[tpu]`.
+tpu = ["torch_tpu"]
+cuda = []
+mlx = ["mlx>=0.18.0"]
+extra = ["faiss-cpu>=1.8.0", "open3d>=0.18.0", "connected-components-3d>=3.18.0"]
+dev = ["pytest>=8.2.0", "ruff>=0.6.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+src = ["src", "tests"]
