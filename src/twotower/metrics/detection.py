@@ -299,10 +299,11 @@ def evaluate_3d_roi_detection(
         else:
             fp += 1
 
-    n_gt = len(parsed_gts)
-    n_pred = len(sorted_rois)
-    fn = n_gt - tp
+    return _detection_summary(tp, fp, n_gt=len(parsed_gts), n_parts=resolved_parts)
 
+
+def _detection_summary(tp: int, fp: int, *, n_gt: int, n_parts: int) -> dict[str, float]:
+    n_pred = tp + fp
     recall = float(tp / n_gt) if n_gt > 0 else 1.0
     if n_pred > 0:
         precision = float(tp / n_pred)
@@ -314,16 +315,40 @@ def evaluate_3d_roi_detection(
         "precision": precision,
         "true_positives": float(tp),
         "false_positives": float(fp),
-        "false_negatives": float(fn),
-        "false_positives_per_part": float(fp / resolved_parts),
+        "false_negatives": float(n_gt - tp),
+        "false_positives_per_part": float(fp / n_parts),
         "n_pred": float(n_pred),
         "n_gt": float(n_gt),
-        "n_parts": float(resolved_parts),
+        "n_parts": float(n_parts),
     }
+
+
+def evaluate_3d_roi_detection_by_part(
+    parts: Sequence[tuple[Sequence[ROI], Sequence[dict[str, Any]]]],
+    match_dist_mm: float | None = None,
+    iou_threshold: float = 0.05,
+) -> dict[str, float]:
+    """Evaluate `(pred_rois, ground_truth)` pairs part by part and pool the counts.
+
+    `ROI` carries no part ID and every part has its own coordinate frame, so ROIs from several
+    parts must not be matched in a single `evaluate_3d_roi_detection` call.
+    """
+    if not parts:
+        raise ValueError("parts must be non-empty.")
+    results = [
+        evaluate_3d_roi_detection(rois, gts, match_dist_mm, iou_threshold, n_parts=1) for rois, gts in parts
+    ]
+    return _detection_summary(
+        sum(int(r["true_positives"]) for r in results),
+        sum(int(r["false_positives"]) for r in results),
+        n_gt=sum(int(r["n_gt"]) for r in results),
+        n_parts=len(parts),
+    )
 
 
 __all__ = [
     "evaluate_3d_roi_detection",
+    "evaluate_3d_roi_detection_by_part",
     "patch_auroc",
     "recall_at_fpr",
 ]

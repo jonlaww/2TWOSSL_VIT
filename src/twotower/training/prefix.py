@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import torch
 
 from twotower.backend.precision import autocast_context, module_param_dtype
@@ -7,6 +9,19 @@ from twotower.data.intensity import iter_slice_batches
 from twotower.model.tower2 import extract_prefix
 from twotower.model.twotower import PrefixCache, TwoTowerModel
 from twotower.training.parts import PreparedPart, TrainBatch
+
+
+def _tensor_bytes(tensor: torch.Tensor) -> bytes:
+    return tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+
+def module_fingerprint(module: torch.nn.Module) -> str:
+    """Return a short SHA-256 over every parameter and buffer of `module`."""
+    digest = hashlib.sha256()
+    for name, tensor in sorted(module.state_dict().items()):
+        digest.update(f"{name}:{tensor.dtype}:{tuple(tensor.shape)}".encode())
+        digest.update(_tensor_bytes(tensor))
+    return digest.hexdigest()[:16]
 
 
 class PrefixStore:
@@ -31,14 +46,21 @@ class PrefixStore:
         self._dtype = dtype
         self._backend = backend
         self._param_dtype = module_param_dtype(model.backbone)
+        self._weights_id = module_fingerprint(model.backbone)
 
     def keys(self, part: PreparedPart) -> list[str]:
-        """Return one cache key per slice of `part`."""
-        tag = self._backbone.model_name.replace(".", "_")
-        stack = part.phantom.stack
+        """Return one cache key per slice of `part`.
+
+        The cache outlives a run, so keys cover everything the activations depend on: the padded
+        input pixels, the backbone weights, the compute dtype, and the prefix depth. The part ID and
+        slice index are only there to keep file names readable.
+        """
+        part_id = part.phantom.stack.part_id
+        suffix = f"l{self._first_inject}_{self._dtype}_{self._weights_id}"
         return [
-            f"{stack.part_id}_s{s:04d}_{tag}_b{part.padded.bucket_size}_l{self._first_inject}"
-            for s in range(stack.num_slices)
+            f"{part_id}_s{s:04d}_{hashlib.sha256(_tensor_bytes(live)).hexdigest()[:16]}"
+            f"_{tuple(live.shape)}_{suffix}"
+            for s, live in enumerate(part.padded.live)
         ]
 
     def _compute(self, live: torch.Tensor, grid_hw: tuple[int, int]) -> torch.Tensor:

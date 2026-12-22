@@ -28,12 +28,15 @@ twotower/
 │   ├── backend/                    # Device isolation (R-BE-1..6)
 │   │   ├── device.py               # select_device(), get_torch_device(), build_provenance()
 │   │   ├── precision.py            # resolve_dtype(), autocast_context(), fp32 L2/softmax helpers
+│   │   ├── runtime.py              # resolve_torch_runtime(): backend, torch.device & dtype together
 │   │   └── compile.py              # Persistent XLA/compile cache & maybe_compile()
 │   ├── data/                       # CPU ingestion, prior rendering & synthetic phantoms (D-4)
 │   │   ├── schema.py               # SliceStack, ViewSet, RegistrationResult, ROI, MeasurementRecord
 │   │   ├── path_a.py               # Path A 3D volumetric loader (.npz/.npy & in-memory)
 │   │   ├── path_b.py               # Path B monotonic displacement/6-DoF resampling loader
 │   │   ├── intensity.py            # 3-window physical intensity map, size buckets & slice batching
+│   │   ├── batching.py             # pad_stack() & shared slice micro-batch helpers
+│   │   ├── dataset.py              # Part-level split_parts() & .npz dataset loading
 │   │   ├── registration.py         # ISO50 marching cubes + PCA + point-to-plane ICP registration
 │   │   ├── render_prior.py         # Pure NumPy/SciPy voxelizer, SSP blur, macro/matched & self-topology renderer
 │   │   └── synthetic.py            # Procedural phantom generator (box/cylinder/holes + pores/inclusions/surface)
@@ -45,7 +48,11 @@ twotower/
 │   │   ├── tower2.py               # extract_prefix() & tower2_forward()
 │   │   ├── heads.py                # ClassificationHead & fp32 compute_retrieval_scores()
 │   │   ├── refiner.py              # Stride1CNNRefiner (6 dilated blocks, RF=21) & static-bucket crop builder
+│   │   ├── checkpoint.py           # save_checkpoint() & load_checkpoint()
 │   │   └── twotower.py             # TwoTowerModel, PrefixCache, soft-target focal BCE & refiner BCE+Dice
+│   ├── training/
+│   │   ├── parts.py                # Frozen Tower 1 feature preparation & training micro-batches
+│   │   └── prefix.py               # PrefixStore: content-keyed prefix activation cache
 │   ├── retrieval/
 │   │   ├── similarity.py           # fp32 unit-vector cosine similarity & squared-L2 identity primitives
 │   │   └── memory_bank.py          # Training-free PatchCore/AnomalyDINO-style MemoryBankBaseline + coreset
@@ -56,6 +63,7 @@ twotower/
 │   │   └── run.py                  # End-to-end run_pipeline() orchestrator (Nominal & Self-Topology modes)
 │   ├── metrics/
 │   │   ├── detection.py            # patch_auroc(), recall_at_fpr(), evaluate_3d_roi_detection()
+│   │   ├── aggregate.py            # mean_std() across seeds
 │   │   ├── segmentation.py         # compute_patch_soft_targets(), dice_score(), iou_score()
 │   │   └── metrology.py            # evaluate_volume_uncertainty_coverage(), in-plane vs through-plane errors
 │   └── mlx_port/                   # Apple Silicon MLX v1 inference port (D-2, M7)

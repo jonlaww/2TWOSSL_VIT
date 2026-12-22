@@ -372,15 +372,6 @@ def train_single_seed(
         param_counts["refiner"],
     )
 
-    provenance = build_provenance(
-        backend=exec_backend,
-        dtype=dtype,
-        backbone=model.backbone.model_name,
-        license_id=backbone_license(model.backbone.model_name),
-        weights_path=checkpoint_path,
-        config_path=config_path,
-    ).to_dict()
-
     prepared = [
         prepare_part(part, model, cfg, device=torch_device, dtype=dtype, backend=exec_backend)
         for part in train_parts
@@ -476,6 +467,16 @@ def train_single_seed(
             "frozen_params": str(param_counts["frozen"]),
         }
         saved_ckpt = str(save_checkpoint(model, checkpoint_path, metadata=ckpt_meta))
+
+    # Built after saving so weights_sha256 describes the checkpoint this run wrote.
+    provenance = build_provenance(
+        backend=exec_backend,
+        dtype=dtype,
+        backbone=model.backbone.model_name,
+        license_id=backbone_license(model.backbone.model_name),
+        weights_path=checkpoint_path,
+        config_path=config_path,
+    ).to_dict()
 
     return {
         "seed": int(seed),

@@ -42,6 +42,13 @@ def load_checkpoint(model: TwoTowerModel, weights_path: str | Path) -> tuple[lis
         raise ValueError(f"Unsupported weights format {suffix!r}; expected '.safetensors' or '.pt'.")
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
     logger.info("Loaded weights from %s (missing=%d, unexpected=%d)", path, len(missing), len(unexpected))
+    if missing or unexpected:
+        logger.warning(
+            "%s does not match the model; unmatched weights keep their current values. missing=%s unexpected=%s",
+            path,
+            list(missing)[:8],
+            list(unexpected)[:8],
+        )
     return list(missing), list(unexpected)
 
 

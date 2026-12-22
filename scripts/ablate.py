@@ -19,9 +19,10 @@ from twotower.backend.runtime import resolve_torch_runtime
 from twotower.config import TwoTowerConfig, load_config, with_overrides
 from twotower.data.dataset import assert_disjoint_parts, split_parts
 from twotower.data.render_prior import render_configured_prior
+from twotower.data.schema import ROI
 from twotower.data.synthetic import SyntheticPhantom, generate_phantom_dataset
 from twotower.metrics.aggregate import mean_std
-from twotower.metrics.detection import evaluate_3d_roi_detection, patch_auroc, recall_at_fpr
+from twotower.metrics.detection import evaluate_3d_roi_detection_by_part, patch_auroc, recall_at_fpr
 from twotower.metrics.segmentation import dice_score, patch_targets
 from twotower.model.backbone import FrozenDINOBackbone, backbone_license
 from twotower.model.twotower import TwoTowerModel, combined_loss, make_cosine_warmup_scheduler
@@ -128,8 +129,7 @@ def _evaluate_condition(
     all_scores: list[np.ndarray] = []
     all_targets: list[np.ndarray] = []
     dices: list[float] = []
-    pred_rois_all = []
-    gt_entries_all: list[dict[str, Any]] = []
+    detections: list[tuple[list[ROI], list[dict[str, Any]]]] = []
 
     total_slices = 0
     total_stage1_s = 0.0
@@ -207,24 +207,19 @@ def _evaluate_condition(
             retrieval_anomaly_threshold=eval_cfg.stage2.retrieval_anomaly_threshold,
             mode=prior_mode,
         )
-        pred_rois_all.extend(rois)
-        for d in phantom.defects:
-            gt_entries_all.append(
-                {
-                    "part_id": stack.part_id,
-                    "center_mm": d.center_mm,
-                    "radius_mm": d.radius_mm,
-                    "class_id": d.class_id,
-                }
+        detections.append(
+            (
+                rois,
+                [
+                    {"center_mm": d.center_mm, "radius_mm": d.radius_mm, "class_id": d.class_id}
+                    for d in phantom.defects
+                ],
             )
+        )
 
     flat_scores = np.concatenate(all_scores, axis=0)
     flat_targets = np.concatenate(all_targets, axis=0)
-    roi_metrics = evaluate_3d_roi_detection(
-        pred_rois_all,
-        gt_entries_all,
-        n_parts=len(val_parts),
-    )
+    roi_metrics = evaluate_3d_roi_detection_by_part(detections)
 
     ms_per_slice = (total_stage1_s * 1000.0) / max(1, total_slices)
     render_ms_per_part = (total_render_s * 1000.0) / max(1, len(val_parts))
