@@ -472,6 +472,7 @@ def determine_status(
     max_noise_sigma: float | None = None,
     request_outer_surface_delta: bool = False,
     outside_fov: bool = False,
+    truncated: bool = False,
 ) -> tuple[str, str]:
     """Determine standardized `(status, reason)` per §7.7 and T-11.
 
@@ -479,7 +480,8 @@ def determine_status(
         1. `collect_different_data`: fundamental data/mode incompatibility (thinner than slice,
            outer-surface delta requested in Self-Topology Mode, target outside scanned FOV).
         2. `repeat_capture`: capture quality below threshold (ICP residual too high,
-           noise sigma above limit, edge `match_fraction < min_match_fraction`).
+           noise sigma above limit, edge `match_fraction < min_match_fraction`,
+           target cut off by the edge of the scan).
         3. `accept`: all checks pass.
     """
     if mode not in ("nominal", "self"):
@@ -514,6 +516,9 @@ def determine_status(
             f"edge match_fraction below limit ({match_fraction:.3f} < {min_match_fraction:.3f})"
         )
 
+    if truncated:
+        repeat_reasons.append("target cut off by the edge of the scan; rescan with the whole target in view")
+
     if repeat_reasons:
         return STATUS_REPEAT_CAPTURE, "; ".join(repeat_reasons)
 
@@ -536,6 +541,27 @@ def _is_roi_outside_fov(roi: ROI, stack: SliceStack, dz_mm: float) -> bool:
     if bz0 < z_min - eps or bz1 > z_max + eps:
         return True
     return bool(roi.slice_range[0] >= stack.num_slices or roi.slice_range[1] <= 0)
+
+
+def _is_target_truncated(
+    target_mask: np.ndarray,
+    valid: np.ndarray,
+    origin: tuple[int, int, int],
+) -> bool:
+    """Return True if the target touches the end of the stack, its in-plane border, or an invalid pixel.
+
+    `target_mask` is a crop of the `[S, H, W]` grid of `valid` starting at `origin`. Whatever lies
+    beyond such a face was not scanned, so the measured extent and volume are only partial.
+    """
+    halo_valid = np.zeros(tuple(n + 2 for n in target_mask.shape), dtype=np.bool_)
+    src, dst = [], []
+    for start, size, limit in zip(origin, target_mask.shape, valid.shape, strict=True):
+        lo, hi = max(0, start - 1), min(limit, start + size + 1)
+        src.append(slice(lo, hi))
+        dst.append(slice(lo - (start - 1), hi - (start - 1)))
+    halo_valid[tuple(dst)] = valid[tuple(src)]
+    reach = ndimage.binary_dilation(np.pad(target_mask, 1))  # face neighbours only
+    return bool(np.any(reach & ~halo_valid))
 
 
 def _isolate_central_component(refined_probs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -883,6 +909,7 @@ def refine_and_measure_roi(
         max_noise_sigma=max_noise_sigma,
         request_outer_surface_delta=request_outer_surface_delta,
         outside_fov=fov_out,
+        truncated=_is_target_truncated(target_mask_3d, stack.valid, (s_start, y0, x0)),
     )
 
     return MeasurementRecord(

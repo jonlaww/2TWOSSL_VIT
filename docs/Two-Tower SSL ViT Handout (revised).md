@@ -372,7 +372,7 @@ Every measurement returns value, unit, uncertainty, and a status with a specific
 | Status | Example triggers (thresholds in config) |
 | :--- | :--- |
 | `accept` | All checks pass. |
-| `repeat_capture` | `match_fraction < stage3.min_match_fraction`; ICP residual above limit; noise σ above limit. |
+| `repeat_capture` | `match_fraction < stage3.min_match_fraction`; ICP residual above limit; noise σ above limit; target cut off by the edge of the scan. |
 | `collect_different_data` | Target thinner than the slice thickness; outer-surface Δ requested in Self-Topology Mode; target outside the scanned field of view. |
 
 ### 7.8 Configuration (`configs/default.yaml`)

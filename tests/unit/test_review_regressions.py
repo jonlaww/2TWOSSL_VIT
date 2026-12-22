@@ -11,7 +11,7 @@ import torch
 from twotower.backend.device import sha256_file
 from twotower.config import Stage3Config, TwoTowerConfig, load_config, with_overrides
 from twotower.data.dataset import split_parts
-from twotower.data.schema import ROI, SliceStack
+from twotower.data.schema import ROI, STATUS_ACCEPT, STATUS_REPEAT_CAPTURE, SliceStack
 from twotower.data.synthetic import SyntheticPhantom, generate_phantom_dataset
 from twotower.metrics.detection import evaluate_3d_roi_detection_by_part
 from twotower.model.backbone import FrozenDINOBackbone
@@ -148,3 +148,53 @@ def test_with_overrides_ignores_none_and_revalidates(cfg: TwoTowerConfig) -> Non
     assert (out.runtime.slice_batch, out.runtime.backend) == (2, "cpu")
     with pytest.raises(ValueError):
         with_overrides(cfg, runtime={"slice_batch": 0})
+
+
+@pytest.mark.parametrize(
+    ("where", "target", "truncated"),
+    [
+        ("inside", (slice(2, 6), slice(20, 40), slice(20, 40)), False),
+        ("across the full width", (slice(2, 6), slice(20, 40), slice(0, 64)), True),
+        ("one side", (slice(2, 6), slice(20, 40), slice(44, 64)), True),
+        ("first slice", (slice(0, 6), slice(20, 40), slice(20, 40)), True),
+        ("last slice", (slice(2, 8), slice(20, 40), slice(20, 40)), True),
+        ("invalid pixels", (slice(2, 6), slice(20, 40), slice(20, 40)), True),
+    ],
+)
+def test_target_cut_off_by_scan_edge_is_flagged_for_rescan(
+    where: str, target: tuple[slice, slice, slice], truncated: bool
+) -> None:
+    volume = np.zeros((8, 64, 64), dtype=np.float32)
+    volume[target] = 1.0
+    valid = np.ones(volume.shape, dtype=np.bool_)
+    if where == "invalid pixels":
+        valid[:, :, 40:] = False
+    stack = SliceStack(
+        values=volume[:, None],
+        z=np.arange(8, dtype=np.float64),
+        thickness=np.ones(8),
+        spacing=(1.0, 1.0),
+        valid=valid,
+        part_id="edge",
+    )
+    # The crop has no margin in z, as in Stage 2, so touching the crop alone must not count.
+    zs, ys, xs = target
+    record = refine_and_measure_roi(
+        ROI(
+            bbox_mm=((0.0, 0.0, 0.0), (64.0, 64.0, 7.0)),
+            slice_range=(zs.start, zs.stop),
+            class_id=0,
+            score=1.0,
+            class_name="pore",
+            bbox_px=(ys.start - 4, max(0, xs.start - 4), ys.stop + 4, min(64, xs.stop + 4)),
+        ),
+        stack,
+        volume[:, None],
+        np.zeros((8, 1, 64, 64), dtype=np.float32),
+        refiner=None,
+        cfg=Stage3Config(min_match_fraction=0.0),
+        mode="self",
+        provenance={},
+    )
+    assert record.status == (STATUS_REPEAT_CAPTURE if truncated else STATUS_ACCEPT)
+    assert ("cut off by the edge of the scan" in record.reason) == truncated
