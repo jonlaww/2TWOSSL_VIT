@@ -84,10 +84,11 @@ ruff check .
 pytest -v
 ```
 
-On Linux CPU-only machines, install CPU wheels for PyTorch first to avoid pulling CUDA binaries:
+On Linux CPU-only machines, install the CPU wheels for PyTorch first. Install `torch` and `torchvision` together:
+`timm` needs `torchvision`, and mixing a CPU `torch` with the PyPI `torchvision` fails at import.
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[dev]"
 ```
 

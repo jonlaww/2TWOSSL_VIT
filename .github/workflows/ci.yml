@@ -1,14 +1,24 @@
 name: ci
 on: [push, pull_request]
+
+permissions:
+  contents: read
+
 jobs:
   cpu:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      # torch and torchvision must come from the same index. timm depends on torchvision, and a PyPI
+      # torchvision next to a CPU-only torch fails at import ("operator torchvision::nms does not exist").
+      - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e ".[dev]"
+      - run: python -c "import timm, torchvision"
       - run: ruff check .
       - run: pytest
