@@ -20,18 +20,14 @@ from twotower.backend.device import (
     get_torch_device,
     is_available,
 )
-from twotower.backend.precision import autocast_context, resolve_dtype
-from twotower.config import TwoTowerConfig, load_config
-from twotower.data.intensity import (
-    apply_window_map,
-    iter_slice_batches,
-    pad_slice_batch,
-    pad_to_bucket,
-)
-from twotower.data.render_prior import extract_self_topology_volume, render_prior_views
+from twotower.backend.precision import autocast_context, module_param_dtype, resolve_dtype
+from twotower.config import TwoTowerConfig, load_config, with_overrides
+from twotower.data.batching import PaddedStack, pad_matched_sections, pad_stack, slice_batch_metadata
+from twotower.data.intensity import iter_slice_batches, pad_slice_batch
+from twotower.data.render_prior import render_configured_prior
 from twotower.data.schema import SliceStack, ViewSet
 from twotower.data.synthetic import generate_synthetic_phantom
-from twotower.model.backbone import FrozenDINOBackbone, backbone_license
+from twotower.model.backbone import backbone_license
 from twotower.model.tower1 import encode_tower1_macro, encode_tower1_matched
 from twotower.model.twotower import TwoTowerModel
 
@@ -108,10 +104,8 @@ def _read_peak_memory_mb(device: torch.device, tracemalloc_peak_bytes: int) -> f
 
 def _profile_stage1_once(
     model: TwoTowerModel,
-    padded_live: torch.Tensor,
-    padded_valid: torch.Tensor,
+    padded: PaddedStack,
     padded_matched: torch.Tensor | None,
-    z_all: torch.Tensor,
     view_set: ViewSet,
     cfg: TwoTowerConfig,
     device: torch.device,
@@ -120,13 +114,7 @@ def _profile_stage1_once(
 ) -> dict[str, float]:
     """Run one timed Stage 1 pass separating macro K/V encoding from the slice micro-batch loop."""
     slice_batch = cfg.runtime.slice_batch
-    patch_size = model.backbone.patch_size
-    bucket_size = int(padded_live.shape[-1])
-    grid_hw = (bucket_size // patch_size, bucket_size // patch_size)
-    first_param = next(model.backbone.parameters(), None)
-    param_dtype = first_param.dtype if first_param is not None else torch.float32
-    use_matched = padded_matched is not None and cfg.prior.mode == "nominal"
-
+    param_dtype = module_param_dtype(model.backbone)
     with torch.no_grad(), autocast_context(backend, dtype):
         # Phase 1: Macro encoding + macro K/V cache projection (amortized 1/S across slices)
         _sync_device(device)
@@ -152,22 +140,17 @@ def _profile_stage1_once(
         _sync_device(device)
         t_slice0 = time.perf_counter()
         for b_idx, (batch_live, _batch_valid, n_real) in enumerate(
-            iter_slice_batches(padded_live, padded_valid, slice_batch)
+            iter_slice_batches(padded.live, padded.valid, slice_batch)
         ):
             start = b_idx * slice_batch
             end = start + n_real
-            batch_z = torch.zeros((slice_batch,), dtype=torch.float32, device=device)
-            batch_z[:n_real] = z_all[start:end].to(device=device)
-
-            slice_valid = torch.zeros((slice_batch,), dtype=torch.bool, device=device)
-            slice_valid[:n_real] = True
-
+            batch_z, slice_valid = slice_batch_metadata(padded.z, start, n_real, slice_batch, device)
             live_dev = batch_live.to(device=device, dtype=param_dtype)
 
-            if use_matched and padded_matched is not None:
+            if padded_matched is not None:
                 m_chunk, v_chunk, _ = pad_slice_batch(
                     padded_matched[start:end],
-                    padded_valid[start:end],
+                    padded.valid[start:end],
                     slice_batch,
                 )
                 matched_dict = encode_tower1_matched(
@@ -197,13 +180,13 @@ def _profile_stage1_once(
                 batch_prior,
                 retrieval_layer=cfg.heads.retrieval_layer,
                 return_retrieval=True,
-                grid_size=grid_hw,
+                grid_size=padded.grid_hw,
                 slice_valid=slice_valid,
             )
         _sync_device(device)
         slice_loop_ms = (time.perf_counter() - t_slice0) * 1000.0
 
-    num_slices = int(padded_live.shape[0])
+    num_slices = int(padded.live.shape[0])
     total_ms = macro_ms + slice_loop_ms
     return {
         "macro_encode_ms": float(macro_ms),
@@ -243,42 +226,9 @@ def benchmark_backend(
     if stack is None or view_set is None:
         phantom = generate_synthetic_phantom(shape=shape, seed=0)
         stack = phantom.stack
-        if cfg.prior.mode == "nominal":
-            view_set, matched_sections = render_prior_views(
-                phantom.nominal_volume,
-                stack,
-                windows=cfg.intensity.windows,
-                n_views=cfg.prior.n_views,
-                view_kind=cfg.prior.view_kind,
-                h1=cfg.prior.H1,
-                include_matched_sections=True,
-            )
-        else:
-            self_vol = extract_self_topology_volume(stack, mu_nominal=cfg.prior.mu_nominal)
-            view_set, matched_sections = render_prior_views(
-                self_vol,
-                stack,
-                windows=cfg.intensity.windows,
-                n_views=cfg.prior.n_views,
-                view_kind=cfg.prior.view_kind,
-                h1=cfg.prior.H1,
-                include_matched_sections=False,
-            )
+        view_set, matched_sections = render_configured_prior(stack, cfg, phantom.nominal_volume)
 
-    if model is None:
-        bb = FrozenDINOBackbone(cfg.model.backbone, pretrained=pretrained)
-        bench_model = TwoTowerModel(
-            backbone=bb,
-            inject_layers=cfg.model.inject_layers,
-            heads=cfg.model.heads,
-            tau_init=cfg.model.tau_init,
-            num_classes=cfg.model.num_classes,
-            use_tower1=True,
-            retrieval_layer=cfg.heads.retrieval_layer,
-        )
-    else:
-        bench_model = model
-
+    bench_model = model if model is not None else TwoTowerModel.from_config(cfg, pretrained=pretrained)
     bench_model.to(torch_device)
     bench_model.eval()
 
@@ -291,37 +241,19 @@ def benchmark_backend(
     ).to_dict()
 
     patch_size = bench_model.backbone.patch_size
-    live_mapped = apply_window_map(stack.values, cfg.intensity.windows, normalize_imagenet=True)
-    live_cpu = torch.from_numpy(np.ascontiguousarray(live_mapped, dtype=np.float32))
-    valid_cpu = torch.from_numpy(np.ascontiguousarray(stack.valid, dtype=np.bool_))
-    padded_live, padded_valid, _ = pad_to_bucket(
-        live_cpu,
-        valid_cpu,
-        cfg.runtime.size_buckets,
-        patch_size,
+    padded = pad_stack(stack, cfg, patch_size)
+    padded_matched = (
+        pad_matched_sections(matched_sections, stack, cfg, patch_size)
+        if matched_sections is not None and cfg.prior.mode == "nominal"
+        else None
     )
-    bucket_size = int(padded_live.shape[-1])
-
-    padded_matched: torch.Tensor | None = None
-    if matched_sections is not None and cfg.prior.mode == "nominal":
-        m_cpu = torch.from_numpy(np.ascontiguousarray(matched_sections, dtype=np.float32))
-        padded_matched, _, _ = pad_to_bucket(
-            m_cpu,
-            valid_cpu,
-            cfg.runtime.size_buckets,
-            patch_size,
-        )
-
-    z_all = torch.from_numpy(np.ascontiguousarray(stack.z, dtype=np.float32))
 
     # Warmup passes
     for _ in range(max(0, warmup)):
         _profile_stage1_once(
             bench_model,
-            padded_live,
-            padded_valid,
+            padded,
             padded_matched,
-            z_all,
             view_set,
             cfg,
             torch_device,
@@ -341,10 +273,8 @@ def benchmark_backend(
         runs.append(
             _profile_stage1_once(
                 bench_model,
-                padded_live,
-                padded_valid,
+                padded,
                 padded_matched,
-                z_all,
                 view_set,
                 cfg,
                 torch_device,
@@ -373,7 +303,7 @@ def benchmark_backend(
         "backbone": bench_model.backbone.model_name,
         "mode": cfg.prior.mode,
         "num_slices": int(stack.num_slices),
-        "bucket_size": int(bucket_size),
+        "bucket_size": padded.bucket_size,
         "slice_batch": int(cfg.runtime.slice_batch),
         "n_views": int(cfg.prior.n_views),
         "r_max": int(cfg.model.R_max),
@@ -450,27 +380,7 @@ def run_benchmarks(
 
     phantom = generate_synthetic_phantom(shape=shape, seed=0)
     stack = phantom.stack
-    if cfg.prior.mode == "nominal":
-        view_set, matched_sections = render_prior_views(
-            phantom.nominal_volume,
-            stack,
-            windows=cfg.intensity.windows,
-            n_views=cfg.prior.n_views,
-            view_kind=cfg.prior.view_kind,
-            h1=cfg.prior.H1,
-            include_matched_sections=True,
-        )
-    else:
-        self_vol = extract_self_topology_volume(stack, mu_nominal=cfg.prior.mu_nominal)
-        view_set, matched_sections = render_prior_views(
-            self_vol,
-            stack,
-            windows=cfg.intensity.windows,
-            n_views=cfg.prior.n_views,
-            view_kind=cfg.prior.view_kind,
-            h1=cfg.prior.H1,
-            include_matched_sections=False,
-        )
+    view_set, matched_sections = render_configured_prior(stack, cfg, phantom.nominal_volume)
 
     shared_model = model
     if shared_model is None and any(is_available(b) for b in target_backends):
@@ -567,25 +477,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
 
-    cfg = load_config(args.config)
-    overrides: dict[str, Any] = {}
-    if args.size_buckets is not None:
-        overrides.setdefault("runtime", {})["size_buckets"] = list(args.size_buckets)
-    if args.slice_batch is not None:
-        overrides.setdefault("runtime", {})["slice_batch"] = int(args.slice_batch)
-    if args.backbone is not None:
-        overrides.setdefault("model", {})["backbone"] = args.backbone
-    if args.h1 is not None:
-        overrides.setdefault("prior", {})["H1"] = int(args.h1)
-    if args.mode is not None:
-        overrides.setdefault("prior", {})["mode"] = args.mode
-    if args.n_views is not None:
-        overrides.setdefault("prior", {})["n_views"] = int(args.n_views)
-    if overrides:
-        dumped = cfg.model_dump()
-        for sec, vals in overrides.items():
-            dumped[sec].update(vals)
-        cfg = TwoTowerConfig.model_validate(dumped)
+    cfg = with_overrides(
+        load_config(args.config),
+        runtime={"size_buckets": args.size_buckets, "slice_batch": args.slice_batch},
+        model={"backbone": args.backbone},
+        prior={"H1": args.h1, "mode": args.mode, "n_views": args.n_views},
+    )
 
     return run_benchmarks(
         cfg=cfg,

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import math
 import os
@@ -15,6 +14,7 @@ from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import save_file as safetensors_save_file
 from torch import nn
 
+from twotower.backend.precision import fp32_autocast_off
 from twotower.config import TwoTowerConfig
 from twotower.model.adapter import GatedCrossAttention, default_inject_layers
 from twotower.model.backbone import FrozenDINOBackbone, check_commercial_license
@@ -107,14 +107,19 @@ class TwoTowerModel(nn.Module):
         pretrained: bool = True,
         use_tower1: bool = True,
         commercial: bool = False,
+        backbone: FrozenDINOBackbone | None = None,
     ) -> TwoTowerModel:
-        """Instantiate TwoTowerModel from `TwoTowerConfig`, enforcing the R-BB-4 commercial license gate."""
+        """Instantiate from `TwoTowerConfig`, enforcing the R-BB-4 commercial license gate.
+
+        Pass `backbone` to share one frozen backbone between models; `pretrained` is then ignored.
+        """
         check_commercial_license(
-            cfg.model.backbone,
+            backbone.model_name if backbone is not None else cfg.model.backbone,
             dinov3_reviewed=cfg.legal.dinov3_reviewed,
             commercial=commercial,
         )
-        backbone = FrozenDINOBackbone(cfg.model.backbone, pretrained=pretrained)
+        if backbone is None:
+            backbone = FrozenDINOBackbone(cfg.model.backbone, pretrained=pretrained)
         return cls(
             backbone=backbone,
             inject_layers=cfg.model.inject_layers,
@@ -526,12 +531,6 @@ class PrefixCache:
         self._current_bytes = 0
 
 
-def _fp32_autocast_off(device: torch.device) -> contextlib.AbstractContextManager[None]:
-    if torch.amp.is_autocast_available(device.type):
-        return torch.autocast(device_type=device.type, enabled=False)
-    return contextlib.nullcontext()
-
-
 def focal_bce_with_soft_targets(
     logits: torch.Tensor,
     soft_targets: torch.Tensor,
@@ -551,7 +550,7 @@ def focal_bce_with_soft_targets(
             f"logits shape {tuple(logits.shape)} must match soft_targets shape {tuple(soft_targets.shape)}."
         )
 
-    with _fp32_autocast_off(logits.device):
+    with fp32_autocast_off(logits.device):
         logits_f = logits.float()
         targets_f = soft_targets.float().clamp(0.0, 1.0)
         bce = F.binary_cross_entropy_with_logits(logits_f, targets_f, reduction="none")
@@ -581,7 +580,7 @@ def refiner_bce_dice_loss(
             f"logits shape {tuple(logits.shape)} must match targets shape {tuple(targets.shape)}."
         )
 
-    with _fp32_autocast_off(logits.device):
+    with fp32_autocast_off(logits.device):
         logits_f = logits.float()
         targets_f = targets.float().clamp(0.0, 1.0)
         bce_map = F.binary_cross_entropy_with_logits(logits_f, targets_f, reduction="none")

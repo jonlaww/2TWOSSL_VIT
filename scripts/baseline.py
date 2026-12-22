@@ -3,112 +3,53 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
-from twotower.backend.device import build_provenance, get_torch_device, select_device
-from twotower.backend.precision import autocast_context, resolve_dtype
-from twotower.config import TwoTowerConfig, load_config
-from twotower.data.intensity import apply_window_map, iter_slice_batches, pad_to_bucket
-from twotower.data.path_a import load_path_a_file
+from twotower.backend.device import build_provenance
+from twotower.backend.precision import autocast_context, module_param_dtype
+from twotower.backend.runtime import resolve_torch_runtime
+from twotower.config import TwoTowerConfig, load_config, with_overrides
+from twotower.data.batching import pad_stack
+from twotower.data.dataset import assert_disjoint_parts, load_npz_dataset, load_npz_stacks
+from twotower.data.intensity import iter_slice_batches
 from twotower.data.schema import SliceStack
-from twotower.data.synthetic import (
-    CLASS_NAMES,
-    SyntheticPhantom,
-    generate_phantom_dataset,
-)
+from twotower.data.synthetic import CLASS_NAMES, SyntheticPhantom, generate_phantom_dataset
+from twotower.metrics.aggregate import mean_std
 from twotower.metrics.detection import patch_auroc, recall_at_fpr
-from twotower.metrics.segmentation import compute_patch_soft_targets
+from twotower.metrics.segmentation import patch_targets
 from twotower.model.backbone import FrozenDINOBackbone, backbone_license
 from twotower.retrieval.memory_bank import MemoryBankBaseline
 
 logger = logging.getLogger("twotower.scripts.baseline")
 
 
-def _mean_std(values: Sequence[float]) -> dict[str, float]:
-    finite = [float(v) for v in values if math.isfinite(float(v))]
-    if not finite:
-        return {"mean": float("nan"), "std": float("nan")}
-    arr = np.asarray(finite, dtype=np.float64)
-    return {
-        "mean": float(np.mean(arr)),
-        "std": float(np.std(arr, ddof=0)),
-    }
-
-
 def extract_stack_patch_features(
     backbone: FrozenDINOBackbone,
     stack: SliceStack,
     cfg: TwoTowerConfig,
-    device: torch.device | str,
+    device: torch.device,
     dtype: torch.dtype,
     backend: str = "cpu",
-) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int], int]:
-    """Extract final-layer frozen SSL patch features `[S, M, D]` using the shared pipeline preprocessing (R-HD-3).
-
-    Uses the identical 3-window intensity map, static size buckets, and fixed micro-batch size
-    as the two-tower model (R-DT-3, R-DT-4, R-HD-3).
+) -> tuple[torch.Tensor, int]:
+    """Extract final-layer frozen SSL patch features with the two-tower preprocessing (R-HD-3).
 
     Returns:
-        `(features [S, M, D] fp32 CPU, valid_patch_mask [S, M] bool CPU, grid_hw, bucket_size)`.
+        `(features [S, M, D] fp32 CPU, bucket_size)`.
     """
-    torch_device = torch.device(device)
-    patch_size = backbone.patch_size
-    slice_batch = cfg.runtime.slice_batch
-
-    first_param = next(backbone.parameters(), None)
-    if first_param is not None and first_param.device != torch_device:
-        backbone.to(torch_device)
-    param_dtype = first_param.dtype if first_param is not None else torch.float32
-
-    mapped = apply_window_map(stack.values, cfg.intensity.windows, normalize_imagenet=True)
-    live_cpu = torch.from_numpy(np.ascontiguousarray(mapped, dtype=np.float32))
-    valid_cpu = torch.from_numpy(np.ascontiguousarray(stack.valid, dtype=np.bool_))
-
-    padded_live, padded_valid, _ = pad_to_bucket(
-        live_cpu,
-        valid_cpu,
-        cfg.runtime.size_buckets,
-        patch_size,
-    )
-    bucket_size = int(padded_live.shape[-1])
-    grid_hw = (bucket_size // patch_size, bucket_size // patch_size)
-
-    patch_valid = (
-        compute_patch_soft_targets(
-            padded_valid[:, None, :, :].to(torch.float32),
-            patch_size,
-        ).squeeze(-1)
-        > 0.0
-    )
-
+    padded = pad_stack(stack, cfg, backbone.patch_size)
+    param_dtype = module_param_dtype(backbone)
     chunks: list[torch.Tensor] = []
-    backbone.eval()
     with torch.no_grad(), autocast_context(backend, dtype):
-        for batch_live, _batch_valid, n_real in iter_slice_batches(
-            padded_live,
-            padded_valid,
-            slice_batch,
-        ):
-            live_dev = batch_live.to(device=torch_device, dtype=param_dtype)
-            feats = backbone.forward_plain(live_dev)  # [slice_batch, M, D]
-            chunks.append(feats[:n_real].detach().to(device="cpu", dtype=torch.float32))
-
-    features = torch.cat(chunks, dim=0).contiguous()
-    return features, patch_valid, grid_hw, bucket_size
-
-
-def _pad_gt_mask(gt_mask: np.ndarray, bucket_size: int) -> torch.Tensor:
-    arr = np.asarray(gt_mask, dtype=np.float32)
-    s, k, h, w = arr.shape
-    padded = np.zeros((s, k, bucket_size, bucket_size), dtype=np.float32)
-    padded[:, :, :h, :w] = arr
-    return torch.from_numpy(padded)
+        for live, _valid, n_real in iter_slice_batches(padded.live, padded.valid, cfg.runtime.slice_batch):
+            feats = backbone.forward_plain(live.to(device=device, dtype=param_dtype))  # [B, M, D]
+            chunks.append(feats[:n_real].to(device="cpu", dtype=torch.float32))
+    return torch.cat(chunks, dim=0).contiguous(), padded.bucket_size
 
 
 def run_memory_bank_baseline(
@@ -134,19 +75,11 @@ def run_memory_bank_baseline(
 
     good_ids = {s.part_id for s in good_stacks}
     eval_ids = {p.stack.part_id for p in eval_phantoms}
-    assert good_ids.isdisjoint(eval_ids), (
-        f"Good-part bank and evaluation parts must have disjoint part_ids (R-TR-5), overlap={good_ids & eval_ids}"
-    )
+    assert_disjoint_parts(good_ids, eval_ids)
 
-    # Resolve PyTorch device (fallback to train priority if 'mlx' auto-selected)
-    selected = select_device(prefer=backend or cfg.runtime.backend, task="infer")
-    try:
-        torch_device = get_torch_device(selected)
-        exec_backend = selected
-    except RuntimeError:
-        exec_backend = select_device(prefer=None, task="train")
-        torch_device = get_torch_device(exec_backend)
-    dtype = resolve_dtype(exec_backend, prefer_dtype=cfg.runtime.dtype)
+    exec_backend, torch_device, dtype = resolve_torch_runtime(
+        backend or cfg.runtime.backend, cfg.runtime.dtype
+    )
 
     bb = backbone if backbone is not None else FrozenDINOBackbone(cfg.model.backbone, pretrained=pretrained)
     bb.to(torch_device)
@@ -163,7 +96,7 @@ def run_memory_bank_baseline(
     # Extract good-part features once (backbone is frozen & deterministic)
     good_feature_chunks: list[torch.Tensor] = []
     for stack in good_stacks:
-        feats, valid_mask, _, _ = extract_stack_patch_features(
+        feats, bucket_size = extract_stack_patch_features(
             bb,
             stack,
             cfg,
@@ -171,6 +104,8 @@ def run_memory_bank_baseline(
             dtype=dtype,
             backend=exec_backend,
         )
+        no_defects = np.zeros((stack.num_slices, 1, stack.height, stack.width), dtype=np.float32)
+        _, valid_mask = patch_targets(no_defects, stack.valid, bucket_size, bb.patch_size)
         valid_feats = feats[valid_mask]
         if valid_feats.numel() > 0:
             good_feature_chunks.append(valid_feats)
@@ -181,9 +116,8 @@ def run_memory_bank_baseline(
 
     # Extract evaluation features and soft targets once
     eval_entries: list[dict[str, Any]] = []
-    patch_size = bb.patch_size
     for phantom in eval_phantoms:
-        feats, valid_mask, grid_hw, bucket_size = extract_stack_patch_features(
+        feats, bucket_size = extract_stack_patch_features(
             bb,
             phantom.stack,
             cfg,
@@ -191,16 +125,14 @@ def run_memory_bank_baseline(
             dtype=dtype,
             backend=exec_backend,
         )
-        padded_gt = _pad_gt_mask(phantom.gt_mask, bucket_size)
-        soft_targets = compute_patch_soft_targets(padded_gt, patch_size)  # [S, M, K]
+        soft_targets, valid_mask = patch_targets(
+            phantom.gt_mask, phantom.stack.valid, bucket_size, bb.patch_size
+        )
         eval_entries.append(
             {
-                "part_id": phantom.stack.part_id,
                 "features": feats,
                 "valid_mask": valid_mask,
                 "soft_targets": soft_targets,
-                "grid_hw": grid_hw,
-                "bucket_size": bucket_size,
             }
         )
 
@@ -269,8 +201,8 @@ def run_memory_bank_baseline(
         )
 
     aggregate = {
-        "patch_auroc": _mean_std([r["patch_auroc"] for r in per_seed]),
-        "recall_at_1pct_fpr": _mean_std([r["recall_at_1pct_fpr"] for r in per_seed]),
+        "patch_auroc": mean_std([r["patch_auroc"] for r in per_seed]),
+        "recall_at_1pct_fpr": mean_std([r["recall_at_1pct_fpr"] for r in per_seed]),
     }
 
     report: dict[str, Any] = {
@@ -304,48 +236,6 @@ def run_memory_bank_baseline(
         aggregate["recall_at_1pct_fpr"]["std"],
     )
     return report
-
-
-def _load_good_dir(good_dir: str | Path) -> list[SliceStack]:
-    root = Path(good_dir)
-    files = sorted(root.glob("*.npz"))
-    if not files:
-        raise ValueError(f"No .npz files found in {root}.")
-    return [load_path_a_file(p) for p in files]
-
-
-def _load_eval_dir(eval_dir: str | Path, num_classes: int = 3) -> list[SyntheticPhantom]:
-    import trimesh
-
-    root = Path(eval_dir)
-    files = sorted(root.glob("*.npz"))
-    if not files:
-        raise ValueError(f"No .npz files found in {root}.")
-    parts: list[SyntheticPhantom] = []
-    for path in files:
-        stack = load_path_a_file(path)
-        with np.load(path, allow_pickle=False) as archive:
-            gt_mask = (
-                np.asarray(archive["gt_mask"], dtype=np.float32)
-                if "gt_mask" in archive
-                else np.zeros((stack.num_slices, num_classes, stack.height, stack.width), dtype=np.float32)
-            )
-            nom_vol = (
-                np.asarray(archive["nominal_volume"], dtype=np.float32)
-                if "nominal_volume" in archive
-                else stack.values[:, 0, :, :].copy()
-            )
-        parts.append(
-            SyntheticPhantom(
-                stack=stack,
-                nominal_volume=nom_vol,
-                nominal_mesh=trimesh.creation.box(extents=(1.0, 1.0, 1.0)),
-                gt_mask=gt_mask,
-                gt_instance_mask=np.zeros(stack.shape, dtype=np.int32),
-                defects=[],
-            )
-        )
-    return parts
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -388,23 +278,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
 
-    cfg = load_config(args.config)
-    overrides: dict[str, Any] = {}
-    if args.backend is not None:
-        overrides.setdefault("runtime", {})["backend"] = args.backend
-    if args.size_buckets is not None:
-        overrides.setdefault("runtime", {})["size_buckets"] = list(args.size_buckets)
-    if args.slice_batch is not None:
-        overrides.setdefault("runtime", {})["slice_batch"] = int(args.slice_batch)
-    if args.backbone is not None:
-        overrides.setdefault("model", {})["backbone"] = args.backbone
-    if args.bank_size is not None:
-        overrides.setdefault("baseline", {})["bank_size"] = int(args.bank_size)
-    if overrides:
-        dumped = cfg.model_dump()
-        for sec, vals in overrides.items():
-            dumped[sec].update(vals)
-        cfg = TwoTowerConfig.model_validate(dumped)
+    cfg = with_overrides(
+        load_config(args.config),
+        runtime={"backend": args.backend, "size_buckets": args.size_buckets, "slice_batch": args.slice_batch},
+        model={"backbone": args.backbone},
+        baseline={"bank_size": args.bank_size},
+    )
 
     if args.synthetic or (args.good_dir is None and args.eval_dir is None):
         shape = tuple(int(x) for x in args.shape)
@@ -417,17 +296,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             n_surface=0,
         )
         # Ensure globally distinct part_ids between good and eval sets
-        good_stacks = [
-            SliceStack(
-                values=p.stack.values,
-                z=p.stack.z,
-                thickness=p.stack.thickness,
-                spacing=p.stack.spacing,
-                valid=p.stack.valid,
-                part_id=f"good_{p.stack.part_id}",
-            )
-            for p in good_phantoms
-        ]
+        good_stacks = [replace(p.stack, part_id=f"good_{p.stack.part_id}") for p in good_phantoms]
         eval_phantoms = generate_phantom_dataset(
             n_parts=args.n_eval,
             seed=200,
@@ -436,8 +305,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     else:
         if args.good_dir is None or args.eval_dir is None:
             raise ValueError("Both --good-dir and --eval-dir must be specified when not using --synthetic.")
-        good_stacks = _load_good_dir(args.good_dir)
-        eval_phantoms = _load_eval_dir(args.eval_dir, num_classes=cfg.model.num_classes)
+        good_stacks = load_npz_stacks(args.good_dir)
+        eval_phantoms = load_npz_dataset(args.eval_dir, num_classes=cfg.model.num_classes)
 
     return run_memory_bank_baseline(
         good_stacks=good_stacks,
