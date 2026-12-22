@@ -198,8 +198,8 @@ def reciprocal_edge_matching(
     return snapped, match_fraction, rms_residual_px
 
 
-def shoelace_area(contour_mm: np.ndarray) -> float:
-    """Compute polygon area in mm^2 using the shoelace formula (R-S3-5)."""
+def signed_shoelace_area(contour_mm: np.ndarray) -> float:
+    """Compute signed polygon area in mm^2; the sign follows the contour orientation (R-S3-5)."""
     pts = np.asarray(contour_mm, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 2:
         raise ValueError(f"contour_mm must have shape [P, 2], got {pts.shape}.")
@@ -207,7 +207,12 @@ def shoelace_area(contour_mm: np.ndarray) -> float:
         return 0.0
     x = pts[:, 0]
     y = pts[:, 1]
-    return 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def shoelace_area(contour_mm: np.ndarray) -> float:
+    """Compute polygon area in mm^2 using the shoelace formula (R-S3-5)."""
+    return abs(signed_shoelace_area(contour_mm))
 
 
 def contour_perimeter(contour_mm: np.ndarray) -> float:
@@ -810,7 +815,8 @@ def refine_and_measure_roi(
             x_mm = (snapped_px[:, 1] + float(x0)) * dx
             contour_xy_mm = np.column_stack((x_mm, y_mm))
 
-            slice_area += shoelace_area(contour_xy_mm)
+            # find_contours orients holes opposite to outer boundaries, so signed areas subtract them.
+            slice_area += signed_shoelace_area(contour_xy_mm)
             slice_perim += contour_perimeter(contour_xy_mm)
 
             pts_for_delta = (
@@ -822,6 +828,7 @@ def refine_and_measure_roi(
                 z_col = np.full((pts_for_delta.shape[0], 1), z_val, dtype=np.float64)
                 all_contour_pts_mm.append(np.hstack((pts_for_delta, z_col)))
 
+        slice_area = abs(slice_area)
         if slice_area > 0.0 or slice_perim > 0.0:
             areas_mm2.append(slice_area)
             perimeters_mm.append(slice_perim)
@@ -908,4 +915,5 @@ __all__ = [
     "reciprocal_edge_matching",
     "refine_and_measure_roi",
     "shoelace_area",
+    "signed_shoelace_area",
 ]

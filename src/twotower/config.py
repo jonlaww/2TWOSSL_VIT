@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -183,6 +183,14 @@ def _find_default_yaml() -> Path | None:
     return None
 
 
+def with_overrides(cfg: TwoTowerConfig, **sections: dict[str, Any]) -> TwoTowerConfig:
+    """Return a re-validated copy of `cfg` with per-section updates; `None` values mean "not given"."""
+    merged = cfg.model_dump()
+    for section, values in sections.items():
+        merged[section].update({key: val for key, val in values.items() if val is not None})
+    return TwoTowerConfig.model_validate(merged)
+
+
 def load_config(path: str | Path | None = None) -> TwoTowerConfig:
     """Load and validate a TwoTowerConfig from YAML.
 
@@ -223,4 +231,5 @@ __all__ = [
     "TrainConfig",
     "TwoTowerConfig",
     "load_config",
+    "with_overrides",
 ]

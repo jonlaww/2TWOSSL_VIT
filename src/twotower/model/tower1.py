@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from twotower.backend.precision import module_param_dtype
 from twotower.data.schema import VIEW_TYPE_FLAT, ViewSet
 from twotower.model.adapter import GatedCrossAttention, concat_prior_kv
 from twotower.model.backbone import FrozenDINOBackbone
@@ -20,13 +21,6 @@ from twotower.model.geometry import (
 )
 
 logger = logging.getLogger("twotower.model.tower1")
-
-
-def _backbone_param_dtype(bb: nn.Module) -> torch.dtype:
-    first_param = next(bb.parameters(), None)
-    if first_param is None:
-        return torch.float32
-    return first_param.dtype
 
 
 def _compute_context(
@@ -350,7 +344,7 @@ def encode_tower1_macro(
             )
 
     dev = torch.device(device)
-    param_dtype = _backbone_param_dtype(bb)
+    param_dtype = module_param_dtype(bb)
     grid_size = (h1 // bb.patch_size, w1 // bb.patch_size)
 
     with torch.no_grad():
@@ -420,7 +414,7 @@ def encode_tower1_matched(
             )
 
     dev = torch.device(device)
-    param_dtype = _backbone_param_dtype(bb)
+    param_dtype = module_param_dtype(bb)
 
     with torch.no_grad():
         imgs = matched_imgs.to(device=dev, dtype=param_dtype)
@@ -516,15 +510,9 @@ class PriorKVProvider:
             raise RuntimeError("precompute_macro_kv() is only valid in inference mode (training=False).")
         target_layers = list(layers) if layers is not None else list(self.prior.macro_tokens.keys())
         with torch.no_grad():
-            g1_macro = self._get_inference_g1_macro()
             for layer_idx in target_layers:
                 if layer_idx not in self._macro_kv_cache:
-                    adapter = _lookup_adapter(self.adapters, layer_idx)
-                    x1_macro = self.prior.macro_tokens[layer_idx]
-                    self._macro_kv_cache[layer_idx] = adapter.project_kv(
-                        x1_macro,
-                        g1_macro.to(dtype=x1_macro.dtype),
-                    )
+                    self._macro_kv_cache[layer_idx] = self._project_macro(layer_idx)
         return self
 
     def with_matched_batch(
@@ -559,87 +547,50 @@ class PriorKVProvider:
 
     def kv(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return `(k [B, h, R, dh], v [B, h, R, dh], mask [B, R])` for injection layer `layer_idx`."""
+        # Inference caches macro K/V once per part; training recomputes them so gradients flow (R-T1-5).
+        with contextlib.nullcontext() if self.training else torch.no_grad():
+            if self.training:
+                macro_k, macro_v = self._project_macro(layer_idx)
+            else:
+                if layer_idx not in self._macro_kv_cache:
+                    self._macro_kv_cache[layer_idx] = self._project_macro(layer_idx)
+                macro_k, macro_v = self._macro_kv_cache[layer_idx]
+            return concat_prior_kv(
+                macro_k,
+                macro_v,
+                self._macro_mask_for_batch(),
+                *self._project_matched(layer_idx),
+                batch_size=self.batch_size,
+            )
+
+    def _project_macro(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         adapter = _lookup_adapter(self.adapters, layer_idx)
-        x1_macro = self.prior.macro_tokens[layer_idx]
-        macro_mask = self._macro_mask_for_batch()
+        x1 = self.prior.macro_tokens[layer_idx]
+        g1 = (
+            self.g1_mlp(self.prior.macro_geom, self.prior.macro_view_types)
+            if self.training
+            else self._get_inference_g1_macro()
+        )
+        return adapter.project_kv(x1, g1.to(dtype=x1.dtype))
 
-        if self.training:
-            g1_macro = self.g1_mlp(self.prior.macro_geom, self.prior.macro_view_types)
-            macro_k, macro_v = adapter.project_kv(x1_macro, g1_macro.to(dtype=x1_macro.dtype))
-
-            if self.prior.has_matched:
-                assert self.prior.matched_tokens is not None
-                assert self.prior.matched_geom is not None
-                assert self.prior.matched_view_types is not None
-                assert self.prior.matched_mask is not None
-                x1_matched = self.prior.matched_tokens[layer_idx]
-                g1_matched = self.g1_mlp(self.prior.matched_geom, self.prior.matched_view_types)
-                matched_k, matched_v = adapter.project_kv(
-                    x1_matched,
-                    g1_matched.to(dtype=x1_matched.dtype),
-                )
-                matched_mask = self.prior.matched_mask.to(dtype=torch.bool)
-                if self.slice_valid is not None:
-                    sv = self.slice_valid.to(device=matched_mask.device, dtype=torch.bool).unsqueeze(1)
-                    matched_mask = matched_mask & sv
-                return concat_prior_kv(
-                    macro_k,
-                    macro_v,
-                    macro_mask,
-                    matched_k,
-                    matched_v,
-                    matched_mask,
-                    batch_size=self.batch_size,
-                )
-
-            return concat_prior_kv(
-                macro_k,
-                macro_v,
-                macro_mask,
-                batch_size=self.batch_size,
-            )
-
-        # Inference mode: cache macro K/V once per part, compute matched K/V per slice batch (R-T1-5)
-        with torch.no_grad():
-            if layer_idx not in self._macro_kv_cache:
-                g1_macro = self._get_inference_g1_macro()
-                self._macro_kv_cache[layer_idx] = adapter.project_kv(
-                    x1_macro,
-                    g1_macro.to(dtype=x1_macro.dtype),
-                )
-            macro_k, macro_v = self._macro_kv_cache[layer_idx]
-
-            if self.prior.has_matched:
-                assert self.prior.matched_tokens is not None
-                assert self.prior.matched_geom is not None
-                assert self.prior.matched_view_types is not None
-                assert self.prior.matched_mask is not None
-                x1_matched = self.prior.matched_tokens[layer_idx]
-                g1_matched = self.g1_mlp(self.prior.matched_geom, self.prior.matched_view_types)
-                matched_k, matched_v = adapter.project_kv(
-                    x1_matched,
-                    g1_matched.to(dtype=x1_matched.dtype),
-                )
-                matched_mask = self.prior.matched_mask.to(dtype=torch.bool)
-                if self.slice_valid is not None:
-                    sv = self.slice_valid.to(device=matched_mask.device, dtype=torch.bool).unsqueeze(1)
-                    matched_mask = matched_mask & sv
-                return concat_prior_kv(
-                    macro_k,
-                    macro_v,
-                    macro_mask,
-                    matched_k,
-                    matched_v,
-                    matched_mask,
-                    batch_size=self.batch_size,
-                )
-
-            return concat_prior_kv(
-                macro_k,
-                macro_v,
-                macro_mask,
-                batch_size=self.batch_size,
-            )
+    def _project_matched(
+        self, layer_idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[None, None, None]:
+        prior = self.prior
+        if (
+            prior.matched_tokens is None
+            or prior.matched_geom is None
+            or prior.matched_view_types is None
+            or prior.matched_mask is None
+        ):
+            return None, None, None
+        x1 = prior.matched_tokens[layer_idx]
+        g1 = self.g1_mlp(prior.matched_geom, prior.matched_view_types)
+        k, v = _lookup_adapter(self.adapters, layer_idx).project_kv(x1, g1.to(dtype=x1.dtype))
+        mask = prior.matched_mask.to(dtype=torch.bool)
+        if self.slice_valid is not None:
+            mask = mask & self.slice_valid.to(device=mask.device, dtype=torch.bool).unsqueeze(1)
+        return k, v, mask
 
 
 __all__ = [

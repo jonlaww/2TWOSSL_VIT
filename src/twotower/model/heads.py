@@ -1,17 +1,10 @@
 from __future__ import annotations
 
-import contextlib
-
 import torch
 from torch import nn
 
+from twotower.backend.precision import fp32_autocast_off
 from twotower.retrieval.similarity import max_prior_retrieval_score
-
-
-def _fp32_autocast_off(device: torch.device) -> contextlib.AbstractContextManager[None]:
-    if torch.amp.is_autocast_available(device.type):
-        return torch.autocast(device_type=device.type, enabled=False)
-    return contextlib.nullcontext()
 
 
 class ClassificationHead(nn.Module):
@@ -35,7 +28,7 @@ class ClassificationHead(nn.Module):
                 f"ClassificationHead expects last dim {self.dim}, got shape {tuple(tokens.shape)}."
             )
         weight_dtype = self.norm.weight.dtype
-        with _fp32_autocast_off(tokens.device):
+        with fp32_autocast_off(tokens.device):
             x = tokens.to(dtype=weight_dtype)
             return self.proj(self.norm(x)).float()
 
@@ -50,7 +43,7 @@ def compute_retrieval_scores(
     Delegates directly to `twotower.retrieval.similarity.max_prior_retrieval_score` with
     autocast disabled so L2 normalization and cosine similarity matmul always execute in fp32.
     """
-    with _fp32_autocast_off(live_raw_features.device):
+    with fp32_autocast_off(live_raw_features.device):
         return max_prior_retrieval_score(
             live_features=live_raw_features,
             prior_features=prior_raw_features,

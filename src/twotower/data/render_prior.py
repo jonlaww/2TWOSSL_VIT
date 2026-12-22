@@ -14,6 +14,7 @@ from scipy.ndimage import (
     zoom,
 )
 
+from twotower.config import TwoTowerConfig
 from twotower.data.intensity import apply_window_map
 from twotower.data.registration import compute_iso50_threshold
 from twotower.data.schema import (
@@ -524,9 +525,39 @@ def render_prior_views(
     return view_set, matched_sections
 
 
+def render_configured_prior(
+    stack: SliceStack,
+    cfg: TwoTowerConfig,
+    nominal_volume: np.ndarray | None = None,
+    *,
+    include_matched_sections: bool = True,
+) -> tuple[ViewSet, np.ndarray | None]:
+    """Render Tower 1 `(view_set, matched_sections)` for `cfg.prior.mode`.
+
+    Nominal-Prior Mode renders `nominal_volume` with matched sections (R-IN-4). Self-Topology
+    Mode renders the scan's own outer envelope and never has matched sections (R-IN-5).
+    """
+    if cfg.prior.mode == "nominal":
+        if nominal_volume is None:
+            raise ValueError("Nominal-Prior Mode requires `nominal_volume`.")
+        volume, matched = nominal_volume, include_matched_sections
+    else:
+        volume, matched = extract_self_topology_volume(stack, mu_nominal=cfg.prior.mu_nominal), False
+    return render_prior_views(
+        volume,
+        stack,
+        windows=cfg.intensity.windows,
+        n_views=cfg.prior.n_views,
+        view_kind=cfg.prior.view_kind,
+        h1=cfg.prior.H1,
+        include_matched_sections=matched,
+    )
+
+
 __all__ = [
     "apply_ssp_blur_z",
     "extract_self_topology_volume",
+    "render_configured_prior",
     "render_matched_sections_raw",
     "render_prior_views",
     "voxelize_mesh_to_grid",

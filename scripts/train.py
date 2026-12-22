@@ -3,41 +3,29 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import random
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import numpy as np
 import torch
-from safetensors.torch import load_file as safetensors_load_file
 
 from twotower.backend.compile import configure_compile_cache
-from twotower.backend.device import build_provenance, get_torch_device, select_device
-from twotower.backend.precision import autocast_context, resolve_dtype
-from twotower.config import TwoTowerConfig, load_config
-from twotower.data.intensity import (
-    apply_window_map,
-    iter_slice_batches,
-    pad_slice_batch,
-    pad_to_bucket,
-)
-from twotower.data.path_a import load_path_a_file
-from twotower.data.render_prior import extract_self_topology_volume, render_prior_views
-from twotower.data.schema import SliceStack, ViewSet
+from twotower.backend.device import build_provenance
+from twotower.backend.precision import autocast_context, module_param_dtype
+from twotower.backend.runtime import resolve_torch_runtime
+from twotower.config import TwoTowerConfig, load_config, with_overrides
+from twotower.data.dataset import assert_disjoint_parts, load_npz_dataset, split_parts
+from twotower.data.render_prior import render_configured_prior
+from twotower.data.schema import SliceStack
 from twotower.data.synthetic import SyntheticPhantom, generate_phantom_dataset
+from twotower.metrics.aggregate import mean_std
 from twotower.metrics.detection import patch_auroc, recall_at_fpr
-from twotower.metrics.segmentation import compute_patch_soft_targets, dice_score
-from twotower.mlx_port.export import export_weights_safetensors
+from twotower.metrics.segmentation import dice_score, patch_targets
 from twotower.model.backbone import FrozenDINOBackbone, backbone_license
+from twotower.model.checkpoint import save_checkpoint
 from twotower.model.refiner import build_refiner_crop
-from twotower.model.tower1 import (
-    PriorFeatures,
-    encode_tower1_macro,
-    encode_tower1_matched,
-)
-from twotower.model.tower2 import extract_prefix
 from twotower.model.twotower import (
     PrefixCache,
     TwoTowerModel,
@@ -46,184 +34,10 @@ from twotower.model.twotower import (
 )
 from twotower.pipeline.stage1 import run_stage1
 from twotower.pipeline.stage2_grouping import upsample_dense_maps
+from twotower.training.parts import PreparedPart, iter_train_batches, prepare_part, set_seed
+from twotower.training.prefix import PrefixStore
 
 logger = logging.getLogger("twotower.scripts.train")
-
-TPart = TypeVar("TPart")
-
-
-def set_seed(seed: int) -> None:
-    """Seed Python, NumPy, and PyTorch RNGs deterministically (R-TR-6)."""
-    s = int(seed)
-    random.seed(s)
-    np.random.seed(s)
-    torch.manual_seed(s)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(s)
-
-
-def _extract_part_id(item: Any) -> str:
-    if isinstance(item, SyntheticPhantom):
-        return str(item.stack.part_id)
-    if isinstance(item, SliceStack):
-        return str(item.part_id)
-    if isinstance(item, dict) and "part_id" in item:
-        return str(item["part_id"])
-    stack = getattr(item, "stack", None)
-    if stack is not None and hasattr(stack, "part_id"):
-        return str(stack.part_id)
-    if hasattr(item, "part_id"):
-        return str(item.part_id)
-    raise TypeError(f"Cannot extract part_id from item of type {type(item).__name__}.")
-
-
-def split_parts(
-    parts: Sequence[TPart],
-    val_fraction: float = 0.25,
-    seed: int = 0,
-) -> tuple[list[TPart], list[TPart]]:
-    """Part-level train/validation split enforcing zero part_id overlap (R-TR-5).
-
-    Slices or samples belonging to the same `part_id` are always kept together in either
-    train or validation to prevent slice-level leakage.
-    """
-    if not parts:
-        raise ValueError("parts must be non-empty.")
-    if not math.isfinite(val_fraction) or val_fraction <= 0.0 or val_fraction >= 1.0:
-        raise ValueError(f"val_fraction must be in (0, 1), got {val_fraction}.")
-
-    grouped: dict[str, list[TPart]] = {}
-    for item in parts:
-        pid = _extract_part_id(item)
-        grouped.setdefault(pid, []).append(item)
-
-    unique_ids = sorted(grouped.keys())
-    if len(unique_ids) < 2:
-        raise ValueError(
-            f"Part-level train/val split requires at least 2 distinct part_ids, got {len(unique_ids)}."
-        )
-
-    rng = random.Random(int(seed))
-    shuffled_ids = list(unique_ids)
-    rng.shuffle(shuffled_ids)
-
-    n_val = max(1, min(len(shuffled_ids) - 1, round(len(shuffled_ids) * val_fraction)))
-    val_id_set = set(shuffled_ids[:n_val])
-    train_id_set = set(shuffled_ids[n_val:])
-
-    # Mandatory R-TR-5 leakage guard: zero part_id overlap between train and val.
-    assert train_id_set.isdisjoint(val_id_set), (
-        f"Part-level split overlap detected: {train_id_set & val_id_set}"
-    )
-
-    train_items: list[TPart] = []
-    val_items: list[TPart] = []
-    for item in parts:
-        pid = _extract_part_id(item)
-        if pid in val_id_set:
-            val_items.append(item)
-        else:
-            train_items.append(item)
-
-    train_out_ids = {_extract_part_id(x) for x in train_items}
-    val_out_ids = {_extract_part_id(x) for x in val_items}
-    assert train_out_ids.isdisjoint(val_out_ids), "Part-level split invariant violated."
-    return train_items, val_items
-
-
-def save_checkpoint(
-    model: TwoTowerModel,
-    output_path: str | Path,
-    metadata: dict[str, str] | None = None,
-) -> Path:
-    """Save model weights to `.safetensors` (preferred, D-2) or `.pt`."""
-    dest = Path(output_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.suffix.lower() == ".pt" or dest.suffix.lower() == ".pth":
-        payload = {
-            "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-            "metadata": dict(metadata or {}),
-        }
-        torch.save(payload, dest)
-        return dest
-    return export_weights_safetensors(model, dest, metadata=metadata, dtype="fp32")
-
-
-def load_checkpoint(model: TwoTowerModel, weights_path: str | Path) -> dict[str, Any]:
-    """Load model weights from `.safetensors` or `.pt`/`.pth` checkpoint."""
-    path = Path(weights_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Checkpoint file not found: {path}")
-    suffix = path.suffix.lower()
-    if suffix == ".safetensors":
-        state_dict = safetensors_load_file(str(path), device="cpu")
-        missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        return {"missing_keys": list(missing), "unexpected_keys": list(unexpected)}
-    if suffix in (".pt", ".pth"):
-        loaded = torch.load(str(path), map_location="cpu", weights_only=True)
-        state_dict = loaded["state_dict"] if isinstance(loaded, dict) and "state_dict" in loaded else loaded
-        missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        return {"missing_keys": list(missing), "unexpected_keys": list(unexpected)}
-    raise ValueError(f"Unsupported checkpoint extension {suffix!r}; expected '.safetensors' or '.pt'.")
-
-
-def _mean_std(values: Sequence[float]) -> dict[str, float]:
-    finite = [float(v) for v in values if math.isfinite(float(v))]
-    if not finite:
-        return {"mean": float("nan"), "std": float("nan")}
-    arr = np.asarray(finite, dtype=np.float64)
-    return {
-        "mean": float(np.mean(arr)),
-        "std": float(np.std(arr, ddof=0)),
-    }
-
-
-def _backbone_param_dtype(model: TwoTowerModel) -> torch.dtype:
-    first_param = next(model.backbone.parameters(), None)
-    return first_param.dtype if first_param is not None else torch.float32
-
-
-def _build_prior_for_phantom(
-    phantom: SyntheticPhantom,
-    cfg: TwoTowerConfig,
-) -> tuple[ViewSet, np.ndarray | None]:
-    if cfg.prior.mode == "nominal":
-        return render_prior_views(
-            phantom.nominal_volume,
-            phantom.stack,
-            windows=cfg.intensity.windows,
-            n_views=cfg.prior.n_views,
-            view_kind=cfg.prior.view_kind,
-            h1=cfg.prior.H1,
-            include_matched_sections=True,
-        )
-    self_vol = extract_self_topology_volume(phantom.stack, mu_nominal=cfg.prior.mu_nominal)
-    return render_prior_views(
-        self_vol,
-        phantom.stack,
-        windows=cfg.intensity.windows,
-        n_views=cfg.prior.n_views,
-        view_kind=cfg.prior.view_kind,
-        h1=cfg.prior.H1,
-        include_matched_sections=False,
-    )
-
-
-def _pad_gt_mask_to_bucket(
-    gt_mask: np.ndarray,
-    bucket_size: int,
-    num_classes: int,
-) -> torch.Tensor:
-    """Zero-pad `[S, K, H, W]` ground-truth mask to `[S, num_classes, bucket_size, bucket_size]`."""
-    arr = np.asarray(gt_mask, dtype=np.float32)
-    if arr.ndim != 4:
-        raise ValueError(f"gt_mask must have shape [S, K, H, W], got {arr.shape}.")
-    num_slices, k_in, orig_h, orig_w = arr.shape
-    padded = np.zeros((num_slices, num_classes, bucket_size, bucket_size), dtype=np.float32)
-    k_copy = min(k_in, num_classes)
-    padded[:, :k_copy, :orig_h, :orig_w] = arr[:, :k_copy, :orig_h, :orig_w]
-    return torch.from_numpy(padded)
-
 
 def _extract_refiner_training_batch(
     stack: SliceStack,
@@ -327,175 +141,6 @@ def _extract_refiner_training_batch(
     )
 
 
-def _prepare_part_cache_item(
-    phantom: SyntheticPhantom,
-    model: TwoTowerModel,
-    cfg: TwoTowerConfig,
-    device: torch.device,
-    dtype: torch.dtype,
-    backend: str,
-    prefix_cache: PrefixCache | None,
-    cache_stats: dict[str, int],
-) -> dict[str, Any]:
-    """Precompute frozen Tower 1 features (R-T1-5) and optional prefix cache keys (R-TR-2) for a part."""
-    stack = phantom.stack
-    patch_size = model.backbone.patch_size
-    slice_batch = cfg.runtime.slice_batch
-    param_dtype = _backbone_param_dtype(model)
-
-    live_mapped = apply_window_map(stack.values, cfg.intensity.windows, normalize_imagenet=True)
-    live_cpu = torch.from_numpy(np.ascontiguousarray(live_mapped, dtype=np.float32))
-    valid_cpu = torch.from_numpy(np.ascontiguousarray(stack.valid, dtype=np.bool_))
-    padded_live, padded_valid, orig_hw = pad_to_bucket(
-        live_cpu,
-        valid_cpu,
-        cfg.runtime.size_buckets,
-        patch_size,
-    )
-    bucket_size = int(padded_live.shape[-1])
-    grid_hw = (bucket_size // patch_size, bucket_size // patch_size)
-
-    padded_gt = _pad_gt_mask_to_bucket(phantom.gt_mask, bucket_size, cfg.model.num_classes)
-    soft_targets = compute_patch_soft_targets(padded_gt, patch_size)  # [S, M, K]
-    patch_valid = (
-        compute_patch_soft_targets(padded_valid[:, None, :, :].to(torch.float32), patch_size).squeeze(-1) > 0.0
-    )  # [S, M]
-    z_all = torch.from_numpy(np.ascontiguousarray(stack.z, dtype=np.float32))
-
-    use_prior = bool(model.use_tower1 and len(model.inject_layers) > 0)
-    macro_prior: PriorFeatures | None = None
-    matched_batches: list[dict[str, Any] | None] = []
-    prefix_keys: list[str] | None = None
-
-    if use_prior:
-        view_set, matched_sections = _build_prior_for_phantom(phantom, cfg)
-        with torch.no_grad(), autocast_context(backend, dtype):
-            macro_prior = encode_tower1_macro(
-                model.backbone,
-                view_set,
-                model.inject_layers,
-                cfg.model.R_max,
-                device=device,
-                dtype=dtype,
-            ).to(device="cpu", dtype=torch.float32)
-
-        padded_matched: torch.Tensor | None = None
-        if matched_sections is not None and cfg.prior.mode == "nominal":
-            matched_cpu = torch.from_numpy(np.ascontiguousarray(matched_sections, dtype=np.float32))
-            padded_matched, _, _ = pad_to_bucket(
-                matched_cpu,
-                valid_cpu,
-                cfg.runtime.size_buckets,
-                patch_size,
-            )
-
-        first_inject = min(model.inject_layers)
-        if prefix_cache is not None:
-            bb_tag = model.backbone.model_name.replace(".", "_")
-            prefix_keys = [
-                f"{stack.part_id}_s{s_idx:04d}_{bb_tag}_b{bucket_size}_l{first_inject}"
-                for s_idx in range(stack.num_slices)
-            ]
-
-        for b_idx, (batch_live, _batch_valid, n_real) in enumerate(
-            iter_slice_batches(padded_live, padded_valid, slice_batch)
-        ):
-            start = b_idx * slice_batch
-            end = start + n_real
-            batch_z = torch.zeros((slice_batch,), dtype=torch.float32, device=device)
-            batch_z[:n_real] = z_all[start:end].to(device=device)
-
-            if padded_matched is not None:
-                m_chunk, v_chunk, _ = pad_slice_batch(
-                    padded_matched[start:end],
-                    padded_valid[start:end],
-                    slice_batch,
-                )
-                with torch.no_grad(), autocast_context(backend, dtype):
-                    m_dict = encode_tower1_matched(
-                        model.backbone,
-                        m_chunk,
-                        batch_z,
-                        v_chunk,
-                        model.inject_layers,
-                        device=device,
-                        dtype=dtype,
-                    )
-                # Store frozen matched features on CPU so multi-part training stays memory-safe
-                matched_cpu_dict = {
-                    "matched_tokens": {
-                        layer: tok.detach().to(device="cpu", dtype=torch.float32)
-                        for layer, tok in m_dict["matched_tokens"].items()
-                    },
-                    "matched_geom": m_dict["matched_geom"].detach().to(device="cpu", dtype=torch.float32),
-                    "matched_view_types": m_dict["matched_view_types"].detach().to(device="cpu"),
-                    "matched_mask": m_dict["matched_mask"].detach().to(device="cpu"),
-                    "matched_retrieval_tokens": m_dict["matched_retrieval_tokens"].detach().to(
-                        device="cpu", dtype=torch.float32
-                    ),
-                }
-                matched_batches.append(matched_cpu_dict)
-            else:
-                matched_batches.append(None)
-
-            # Populate prefix cache lazily on preparation (R-TR-2)
-            if prefix_cache is not None and prefix_keys is not None:
-                batch_slice_keys = prefix_keys[start:end]
-                if all(k in prefix_cache for k in batch_slice_keys):
-                    cache_stats["hits"] += n_real
-                else:
-                    cache_stats["misses"] += n_real
-                    live_dev = batch_live.to(device=device, dtype=param_dtype)
-                    with torch.no_grad(), autocast_context(backend, dtype):
-                        pref = extract_prefix(
-                            model.backbone,
-                            live_dev,
-                            first_inject,
-                            grid_size=grid_hw,
-                        )
-                    for local_i, key in enumerate(batch_slice_keys):
-                        if key not in prefix_cache:
-                            stored = prefix_cache.put(key, pref[local_i])
-                            if stored:
-                                cache_stats["stored"] += 1
-                            else:
-                                cache_stats["skipped_budget"] += 1
-
-    return {
-        "phantom": phantom,
-        "padded_live": padded_live,
-        "padded_valid": padded_valid,
-        "soft_targets": soft_targets,
-        "patch_valid": patch_valid,
-        "z_all": z_all,
-        "orig_hw": orig_hw,
-        "bucket_size": bucket_size,
-        "grid_hw": grid_hw,
-        "macro_prior": macro_prior,
-        "matched_batches": matched_batches,
-        "prefix_keys": prefix_keys,
-    }
-
-
-def _move_matched_dict(
-    matched_cpu: dict[str, Any],
-    device: torch.device,
-    dtype: torch.dtype,
-) -> dict[str, Any]:
-    return {
-        "matched_tokens": {
-            layer: tok.to(device=device, dtype=dtype)
-            for layer, tok in matched_cpu["matched_tokens"].items()
-        },
-        "matched_geom": matched_cpu["matched_geom"].to(device=device, dtype=torch.float32),
-        "matched_view_types": matched_cpu["matched_view_types"].to(device=device),
-        "matched_mask": matched_cpu["matched_mask"].to(device=device),
-        "matched_retrieval_tokens": matched_cpu["matched_retrieval_tokens"].to(
-            device=device, dtype=dtype
-        ),
-    }
-
-
 def evaluate_model_on_phantoms(
     model: TwoTowerModel,
     phantoms: Sequence[SyntheticPhantom],
@@ -503,9 +148,6 @@ def evaluate_model_on_phantoms(
     device: torch.device | str,
     dtype: torch.dtype,
     backend: str = "cpu",
-    *,
-    prior_sources: Sequence[SyntheticPhantom] | None = None,
-    use_refiner: bool = True,
 ) -> dict[str, float]:
     """Evaluate a `TwoTowerModel` on validation phantoms, computing patch AUROC, Recall@1%FPR, and Dice."""
     torch_device = torch.device(device)
@@ -519,38 +161,13 @@ def evaluate_model_on_phantoms(
     was_training = model.training
     model.eval()
     try:
-        for idx, phantom in enumerate(phantoms):
+        for phantom in phantoms:
             stack = phantom.stack
-            prior_src = prior_sources[idx] if prior_sources is not None else phantom
-
-            view_set: ViewSet | None = None
-            matched_sections: np.ndarray | None = None
-            if model.use_tower1:
-                if cfg.prior.mode == "nominal":
-                    view_set, matched_sections = render_prior_views(
-                        prior_src.nominal_volume,
-                        stack,
-                        windows=cfg.intensity.windows,
-                        n_views=cfg.prior.n_views,
-                        view_kind=cfg.prior.view_kind,
-                        h1=cfg.prior.H1,
-                        include_matched_sections=True,
-                    )
-                else:
-                    self_vol = extract_self_topology_volume(
-                        prior_src.stack,
-                        mu_nominal=cfg.prior.mu_nominal,
-                    )
-                    view_set, matched_sections = render_prior_views(
-                        self_vol,
-                        stack,
-                        windows=cfg.intensity.windows,
-                        n_views=cfg.prior.n_views,
-                        view_kind=cfg.prior.view_kind,
-                        h1=cfg.prior.H1,
-                        include_matched_sections=False,
-                    )
-
+            view_set, matched_sections = (
+                render_configured_prior(stack, cfg, phantom.nominal_volume)
+                if model.use_tower1
+                else (None, None)
+            )
             s1 = run_stage1(
                 model=model,
                 stack=stack,
@@ -563,22 +180,9 @@ def evaluate_model_on_phantoms(
             )
 
             bucket_size = s1.bucket_size
-            valid_cpu = torch.from_numpy(np.ascontiguousarray(stack.valid, dtype=np.bool_))
-            _, padded_valid, _ = pad_to_bucket(
-                torch.zeros((stack.num_slices, 1, stack.height, stack.width), dtype=torch.float32),
-                valid_cpu,
-                cfg.runtime.size_buckets,
-                patch_size,
+            soft_targets, patch_valid = patch_targets(
+                phantom.gt_mask, stack.valid, bucket_size, patch_size, cfg.model.num_classes
             )
-            padded_gt = _pad_gt_mask_to_bucket(phantom.gt_mask, bucket_size, cfg.model.num_classes)
-            soft_targets = compute_patch_soft_targets(padded_gt, patch_size)  # [S, M, K]
-            patch_valid = (
-                compute_patch_soft_targets(
-                    padded_valid[:, None, :, :].to(torch.float32),
-                    patch_size,
-                ).squeeze(-1)
-                > 0.0
-            )  # [S, M]
 
             logits_t = torch.from_numpy(s1.logits)
             loss_dict = combined_loss(
@@ -598,42 +202,27 @@ def evaluate_model_on_phantoms(
             all_scores.append(patch_score)
             all_targets.append(patch_target)
 
-            if use_refiner:
-                probs_up, _ret_up = upsample_dense_maps(
-                    s1.logits,
-                    s1.retrieval,
-                    valid=stack.valid,
-                    grid_hw=s1.grid_hw,
-                    apply_sigmoid=True,
-                    orig_hw=s1.orig_hw,
-                    padded_hw=(bucket_size, bucket_size),
-                )
-                ref_batch = _extract_refiner_training_batch(
-                    stack=stack,
-                    gt_mask=phantom.gt_mask,
-                    logits_batch=logits_t,
-                    retrieval_batch=torch.from_numpy(s1.retrieval),
-                    start_idx=0,
-                    n_real=stack.num_slices,
-                    grid_hw=s1.grid_hw,
-                    bucket_size=bucket_size,
-                    orig_hw=s1.orig_hw,
-                    max_crops=4,
-                )
-                if ref_batch is not None:
-                    ref_in, ref_tgt, ref_msk = ref_batch
-                    with torch.no_grad(), autocast_context(backend, dtype):
-                        ref_logits = model.refiner(ref_in.to(device=torch_device, dtype=torch.float32))
-                    ref_prob = torch.sigmoid(ref_logits.float()).cpu().numpy()
-                    msk_np = ref_msk.numpy() > 0.5
-                    tgt_np = ref_tgt.numpy()
-                    if np.any(msk_np):
-                        ref_dices.append(dice_score((ref_prob[msk_np] >= 0.5).astype(np.float32), tgt_np[msk_np]))
-                else:
-                    # Fallback slice-level Dice from upsampled maps
-                    pred_any = (probs_up.max(axis=1) >= cfg.stage2.threshold).astype(np.float32)
-                    gt_any = (phantom.gt_mask.max(axis=1) > 0.5).astype(np.float32)
-                    ref_dices.append(dice_score(pred_any, gt_any))
+            ref_batch = _extract_refiner_training_batch(
+                stack=stack,
+                gt_mask=phantom.gt_mask,
+                logits_batch=logits_t,
+                retrieval_batch=torch.from_numpy(s1.retrieval),
+                start_idx=0,
+                n_real=stack.num_slices,
+                grid_hw=s1.grid_hw,
+                bucket_size=bucket_size,
+                orig_hw=s1.orig_hw,
+            )
+            # Never None for a whole stack: slice 0 contributes a background crop when it has no defect.
+            assert ref_batch is not None
+            ref_in, ref_tgt, ref_msk = ref_batch
+            with torch.no_grad(), autocast_context(backend, dtype):
+                ref_logits = model.refiner(ref_in.to(device=torch_device, dtype=torch.float32))
+            ref_prob = torch.sigmoid(ref_logits.float()).cpu().numpy()
+            msk_np = ref_msk.numpy() > 0.5
+            if np.any(msk_np):
+                pred = (ref_prob[msk_np] >= 0.5).astype(np.float32)
+                ref_dices.append(dice_score(pred, ref_tgt.numpy()[msk_np]))
     finally:
         if was_training:
             model.train()
@@ -647,6 +236,85 @@ def evaluate_model_on_phantoms(
         "recall_at_1pct_fpr": float(recall_at_fpr(scores_cat, targets_cat, max_fpr=0.01)),
         "refiner_dice": float(np.mean(ref_dices)) if ref_dices else float("nan"),
     }
+
+
+def _train_epoch(
+    model: TwoTowerModel,
+    parts: Sequence[PreparedPart],
+    part_keys: Sequence[list[str]],
+    prefix_store: PrefixStore | None,
+    cfg: TwoTowerConfig,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    scaler: torch.amp.GradScaler,
+    *,
+    order: Sequence[int],
+    device: torch.device,
+    dtype: torch.dtype,
+    backend: str,
+) -> dict[str, list[float]]:
+    """Run one optimizer step per slice micro-batch and return the per-step loss values."""
+    param_dtype = module_param_dtype(model.backbone)
+    step_losses: dict[str, list[float]] = {"total": [], "cls": [], "ref": []}
+
+    for part_idx in order:
+        part = parts[part_idx]
+        padded = part.padded
+        for batch in iter_train_batches(part, model, cfg.runtime.slice_batch, device):
+            # Resume from cached prefix activations when a store is in use (R-TR-2).
+            prefix = prefix_store.load(part, part_keys[part_idx], batch) if prefix_store else None
+            live = batch.live.to(device=device, dtype=param_dtype) if prefix is None else None
+
+            optimizer.zero_grad(set_to_none=True)
+            with autocast_context(backend, dtype):
+                outputs = model.forward_slices(
+                    live_imgs=live,
+                    z_mm=batch.z_mm,
+                    prior=batch.prior,
+                    prefix_tokens=prefix,
+                    retrieval_layer=cfg.heads.retrieval_layer,
+                    return_retrieval=True,
+                    grid_size=padded.grid_hw,
+                    slice_valid=batch.slice_valid,
+                )
+                ref_logits = ref_targets = ref_mask = None
+                if cfg.train.lambda_ref > 0.0:
+                    ref_batch = _extract_refiner_training_batch(
+                        stack=part.phantom.stack,
+                        gt_mask=part.phantom.gt_mask,
+                        logits_batch=outputs["logits"],
+                        retrieval_batch=outputs["retrieval"],
+                        start_idx=batch.start,
+                        n_real=batch.n_real,
+                        grid_hw=padded.grid_hw,
+                        bucket_size=padded.bucket_size,
+                        orig_hw=padded.orig_hw,
+                    )
+                    if ref_batch is not None:
+                        ref_in, ref_targets, ref_mask = ref_batch
+                        ref_logits = model.refiner(ref_in.to(device=device, dtype=param_dtype))
+                        ref_targets = ref_targets.to(device=device, dtype=torch.float32)
+                        ref_mask = ref_mask.to(device=device, dtype=torch.float32)
+
+                losses = combined_loss(
+                    outputs["logits"],
+                    batch.soft_targets,
+                    ref_logits=ref_logits,
+                    ref_targets=ref_targets,
+                    lambda_cls=cfg.train.lambda_cls,
+                    lambda_ref=cfg.train.lambda_ref,
+                    cls_mask=batch.cls_mask,
+                    ref_mask=ref_mask,
+                )
+
+            # A disabled GradScaler passes straight through to backward() and step().
+            scaler.scale(losses["total"]).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            scheduler.step()
+            for name, values in step_losses.items():
+                values.append(float(losses[name].detach().cpu().item()))
+    return step_losses
 
 
 def train_single_seed(
@@ -672,36 +340,20 @@ def train_single_seed(
         raise ValueError("val_parts must be non-empty.")
 
     # Verify zero part_id leakage even when caller supplies pre-split sequences (R-TR-5)
-    train_ids = {_extract_part_id(p) for p in train_parts}
-    val_ids = {_extract_part_id(p) for p in val_parts}
-    assert train_ids.isdisjoint(val_ids), (
-        f"Train/val part_id overlap detected: {train_ids & val_ids}"
-    )
+    train_ids = {p.stack.part_id for p in train_parts}
+    val_ids = {p.stack.part_id for p in val_parts}
+    assert_disjoint_parts(train_ids, val_ids)
 
     set_seed(seed)
     configure_compile_cache(cfg.runtime.compile_cache_dir)
 
-    exec_backend = select_device(prefer=backend or cfg.runtime.backend, task="train")
-    torch_device = get_torch_device(exec_backend)
-    dtype = resolve_dtype(exec_backend, prefer_dtype=cfg.runtime.dtype)
+    exec_backend, torch_device, dtype = resolve_torch_runtime(
+        backend or cfg.runtime.backend, cfg.runtime.dtype, task="train"
+    )
 
-    if reuse_backbone is not None:
-        model = TwoTowerModel(
-            backbone=reuse_backbone,
-            inject_layers=cfg.model.inject_layers,
-            heads=cfg.model.heads,
-            tau_init=cfg.model.tau_init,
-            num_classes=cfg.model.num_classes,
-            use_tower1=use_tower1,
-            retrieval_layer=cfg.heads.retrieval_layer,
-        )
-    else:
-        model = TwoTowerModel.from_config(
-            cfg,
-            pretrained=pretrained,
-            use_tower1=use_tower1,
-            commercial=False,
-        )
+    model = TwoTowerModel.from_config(
+        cfg, pretrained=pretrained, use_tower1=use_tower1, backbone=reuse_backbone
+    )
     model.to(torch_device)
 
     param_counts = model.parameter_counts()
@@ -720,43 +372,33 @@ def train_single_seed(
         param_counts["refiner"],
     )
 
-    provenance = build_provenance(
-        backend=exec_backend,
-        dtype=dtype,
-        backbone=model.backbone.model_name,
-        license_id=backbone_license(model.backbone.model_name),
-        weights_path=checkpoint_path,
-        config_path=config_path,
-    ).to_dict()
+    prepared = [
+        prepare_part(part, model, cfg, device=torch_device, dtype=dtype, backend=exec_backend)
+        for part in train_parts
+    ]
 
-    prefix_cache: PrefixCache | None = None
+    slice_batch = cfg.runtime.slice_batch
+    prefix_store: PrefixStore | None = None
+    part_keys: list[list[str]] = []
     if use_prefix_cache and model.use_tower1 and len(model.inject_layers) > 0:
         cache_root = (
             Path(prefix_cache_dir)
             if prefix_cache_dir is not None
             else Path(cfg.runtime.compile_cache_dir).expanduser() / "prefix_cache"
         )
-        prefix_cache = PrefixCache(cache_root, max_cache_gb=cfg.train.max_prefix_cache_gb)
-
-    cache_stats: dict[str, int] = {"hits": 0, "misses": 0, "stored": 0, "skipped_budget": 0}
-    prepared_train = [
-        _prepare_part_cache_item(
-            phantom,
+        prefix_store = PrefixStore(
+            PrefixCache(cache_root, max_cache_gb=cfg.train.max_prefix_cache_gb),
             model,
-            cfg,
-            torch_device,
-            dtype,
-            exec_backend,
-            prefix_cache,
-            cache_stats,
+            slice_batch,
+            device=torch_device,
+            dtype=dtype,
+            backend=exec_backend,
         )
-        for phantom in train_parts
-    ]
+        part_keys = [prefix_store.keys(part) for part in prepared]
+        for part, keys in zip(prepared, part_keys, strict=True):
+            prefix_store.populate(part, keys)
 
-    slice_batch = cfg.runtime.slice_batch
-    steps_per_epoch = sum(
-        math.ceil(item["phantom"].stack.num_slices / slice_batch) for item in prepared_train
-    )
+    steps_per_epoch = sum(part.num_batches(slice_batch) for part in prepared)
     total_steps = max(1, epochs * steps_per_epoch)
 
     optimizer = model.make_optimizer(
@@ -773,174 +415,34 @@ def train_single_seed(
     use_grad_scaler = exec_backend == "cuda" and dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
 
-    param_dtype = _backbone_param_dtype(model)
-    first_inject = min(model.inject_layers) if model.inject_layers else 0
     history: list[dict[str, float]] = []
     global_step = 0
 
     model.train()
     for epoch in range(epochs):
-        part_order = list(range(len(prepared_train)))
-        random.Random(seed + epoch * 997).shuffle(part_order)
-
-        epoch_total_losses: list[float] = []
-        epoch_cls_losses: list[float] = []
-        epoch_ref_losses: list[float] = []
-
-        for part_idx in part_order:
-            item = prepared_train[part_idx]
-            phantom: SyntheticPhantom = item["phantom"]
-            stack = phantom.stack
-            padded_live: torch.Tensor = item["padded_live"]
-            padded_valid: torch.Tensor = item["padded_valid"]
-            soft_targets: torch.Tensor = item["soft_targets"]
-            patch_valid: torch.Tensor = item["patch_valid"]
-            z_all: torch.Tensor = item["z_all"]
-            grid_hw: tuple[int, int] = item["grid_hw"]
-            bucket_size: int = item["bucket_size"]
-            orig_hw: tuple[int, int] = item["orig_hw"]
-            macro_prior_cpu: PriorFeatures | None = item["macro_prior"]
-            matched_batches: list[dict[str, Any] | None] = item["matched_batches"]
-            prefix_keys: list[str] | None = item["prefix_keys"]
-
-            macro_prior_dev = (
-                macro_prior_cpu.to(device=torch_device, dtype=param_dtype)
-                if macro_prior_cpu is not None
-                else None
-            )
-
-            for b_idx, (batch_live, _batch_valid, n_real) in enumerate(
-                iter_slice_batches(padded_live, padded_valid, slice_batch)
-            ):
-                start = b_idx * slice_batch
-                end = start + n_real
-
-                batch_z = torch.zeros((slice_batch,), dtype=torch.float32, device=torch_device)
-                batch_z[:n_real] = z_all[start:end].to(device=torch_device)
-
-                slice_valid = torch.zeros((slice_batch,), dtype=torch.bool, device=torch_device)
-                slice_valid[:n_real] = True
-
-                num_patches = grid_hw[0] * grid_hw[1]
-                batch_soft = torch.zeros(
-                    (slice_batch, num_patches, cfg.model.num_classes),
-                    dtype=torch.float32,
-                    device=torch_device,
-                )
-                batch_soft[:n_real] = soft_targets[start:end].to(device=torch_device)
-
-                batch_cls_mask = torch.zeros((slice_batch, num_patches), dtype=torch.bool, device=torch_device)
-                batch_cls_mask[:n_real] = patch_valid[start:end].to(device=torch_device)
-
-                batch_prior: PriorFeatures | None = macro_prior_dev
-                if macro_prior_dev is not None and b_idx < len(matched_batches):
-                    m_cpu = matched_batches[b_idx]
-                    if m_cpu is not None:
-                        batch_prior = macro_prior_dev.with_matched(
-                            _move_matched_dict(m_cpu, torch_device, param_dtype)
-                        )
-
-                # Load cached prefix activations if available; otherwise run live_imgs (R-TR-2)
-                batch_prefix: torch.Tensor | None = None
-                live_dev: torch.Tensor | None = None
-                if model.use_tower1 and prefix_cache is not None and prefix_keys is not None:
-                    loaded_slices: list[torch.Tensor] = []
-                    all_hit = True
-                    for key in prefix_keys[start:end]:
-                        cached = prefix_cache.get(key, device=torch_device, dtype=param_dtype)
-                        if cached is None:
-                            all_hit = False
-                            break
-                        loaded_slices.append(cached)
-                    if all_hit and loaded_slices:
-                        cache_stats["hits"] += n_real
-                        t_seq, dim = loaded_slices[0].shape
-                        batch_prefix = torch.zeros(
-                            (slice_batch, t_seq, dim),
-                            dtype=param_dtype,
-                            device=torch_device,
-                        )
-                        batch_prefix[:n_real] = torch.stack(loaded_slices, dim=0)
-                    else:
-                        cache_stats["misses"] += n_real
-                        live_dev = batch_live.to(device=torch_device, dtype=param_dtype)
-                        with torch.no_grad(), autocast_context(exec_backend, dtype):
-                            batch_prefix = extract_prefix(
-                                model.backbone,
-                                live_dev,
-                                first_inject,
-                                grid_size=grid_hw,
-                            )
-                        live_dev = None
-                else:
-                    live_dev = batch_live.to(device=torch_device, dtype=param_dtype)
-
-                optimizer.zero_grad(set_to_none=True)
-                with autocast_context(exec_backend, dtype):
-                    outputs = model.forward_slices(
-                        live_imgs=live_dev,
-                        z_mm=batch_z,
-                        prior=batch_prior,
-                        prefix_tokens=batch_prefix,
-                        retrieval_layer=cfg.heads.retrieval_layer,
-                        return_retrieval=True,
-                        grid_size=grid_hw,
-                        slice_valid=slice_valid,
-                    )
-
-                    ref_batch = _extract_refiner_training_batch(
-                        stack=stack,
-                        gt_mask=phantom.gt_mask,
-                        logits_batch=outputs["logits"],
-                        retrieval_batch=outputs["retrieval"],
-                        start_idx=start,
-                        n_real=n_real,
-                        grid_hw=grid_hw,
-                        bucket_size=bucket_size,
-                        orig_hw=orig_hw,
-                    )
-                    if ref_batch is not None and cfg.train.lambda_ref > 0.0:
-                        ref_in, ref_tgt, ref_msk = ref_batch
-                        ref_logits = model.refiner(ref_in.to(device=torch_device, dtype=param_dtype))
-                        ref_targets_dev = ref_tgt.to(device=torch_device, dtype=torch.float32)
-                        ref_mask_dev = ref_msk.to(device=torch_device, dtype=torch.float32)
-                    else:
-                        ref_logits = None
-                        ref_targets_dev = None
-                        ref_mask_dev = None
-
-                    losses = combined_loss(
-                        outputs["logits"],
-                        batch_soft,
-                        ref_logits=ref_logits,
-                        ref_targets=ref_targets_dev,
-                        lambda_cls=cfg.train.lambda_cls,
-                        lambda_ref=cfg.train.lambda_ref,
-                        cls_mask=batch_cls_mask,
-                        ref_mask=ref_mask_dev,
-                    )
-                    loss_total = losses["total"]
-
-                if use_grad_scaler:
-                    scaler.scale(loss_total).backward()
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    loss_total.backward()
-                    optimizer.step()
-                scheduler.step()
-                global_step += 1
-
-                epoch_total_losses.append(float(loss_total.detach().cpu().item()))
-                epoch_cls_losses.append(float(losses["cls"].detach().cpu().item()))
-                epoch_ref_losses.append(float(losses["ref"].detach().cpu().item()))
-
+        order = list(range(len(prepared)))
+        random.Random(seed + epoch * 997).shuffle(order)
+        losses = _train_epoch(
+            model,
+            prepared,
+            part_keys,
+            prefix_store,
+            cfg,
+            optimizer,
+            scheduler,
+            scaler,
+            order=order,
+            device=torch_device,
+            dtype=dtype,
+            backend=exec_backend,
+        )
+        global_step += len(losses["total"])
         history.append(
             {
                 "epoch": float(epoch + 1),
-                "train_total_loss": float(np.mean(epoch_total_losses)),
-                "train_cls_loss": float(np.mean(epoch_cls_losses)),
-                "train_ref_loss": float(np.mean(epoch_ref_losses)),
+                "train_total_loss": float(np.mean(losses["total"])),
+                "train_cls_loss": float(np.mean(losses["cls"])),
+                "train_ref_loss": float(np.mean(losses["ref"])),
                 "lr_adapter": float(optimizer.param_groups[0]["lr"]),
             }
         )
@@ -966,7 +468,16 @@ def train_single_seed(
         }
         saved_ckpt = str(save_checkpoint(model, checkpoint_path, metadata=ckpt_meta))
 
-    prefix_cache_bytes = prefix_cache.current_size_bytes() if prefix_cache is not None else 0
+    # Built after saving so weights_sha256 describes the checkpoint this run wrote.
+    provenance = build_provenance(
+        backend=exec_backend,
+        dtype=dtype,
+        backbone=model.backbone.model_name,
+        license_id=backbone_license(model.backbone.model_name),
+        weights_path=checkpoint_path,
+        config_path=config_path,
+    ).to_dict()
+
     return {
         "seed": int(seed),
         "epochs": int(epochs),
@@ -977,9 +488,13 @@ def train_single_seed(
         "history": history,
         "val_metrics": val_metrics,
         "prefix_cache": {
-            "enabled": prefix_cache is not None,
-            "bytes": int(prefix_cache_bytes),
-            **cache_stats,
+            "enabled": prefix_store is not None,
+            "bytes": prefix_store.cache.current_size_bytes() if prefix_store is not None else 0,
+            **(
+                prefix_store.stats
+                if prefix_store is not None
+                else {"hits": 0, "misses": 0, "stored": 0, "skipped_budget": 0}
+            ),
         },
         "checkpoint": saved_ckpt,
         "provenance": provenance,
@@ -1045,7 +560,7 @@ def train_multi_seed(
 
     metric_keys = ("val_cls_loss", "patch_auroc", "recall_at_1pct_fpr", "refiner_dice")
     aggregate = {
-        key: _mean_std([run["val_metrics"][key] for run in per_seed])
+        key: mean_std([run["val_metrics"][key] for run in per_seed])
         for key in metric_keys
     }
 
@@ -1076,49 +591,6 @@ def train_multi_seed(
         aggregate["refiner_dice"]["std"],
     )
     return summary
-
-
-def load_npz_dataset(data_dir: str | Path, num_classes: int = 3) -> list[SyntheticPhantom]:
-    """Load real or pre-generated `.npz` parts from a directory into `SyntheticPhantom` containers."""
-    import trimesh
-
-    root = Path(data_dir)
-    if not root.is_dir():
-        raise FileNotFoundError(f"Dataset directory not found: {root}")
-
-    files = sorted(root.glob("*.npz"))
-    if not files:
-        raise ValueError(f"No .npz files found in {root}.")
-
-    parts: list[SyntheticPhantom] = []
-    for path in files:
-        stack = load_path_a_file(path)
-        with np.load(path, allow_pickle=False) as archive:
-            if "gt_mask" in archive:
-                gt_mask = np.asarray(archive["gt_mask"], dtype=np.float32)
-            else:
-                gt_mask = np.zeros((stack.num_slices, num_classes, stack.height, stack.width), dtype=np.float32)
-            if "nominal_volume" in archive:
-                nom_vol = np.asarray(archive["nominal_volume"], dtype=np.float32)
-            else:
-                nom_vol = stack.values[:, 0, :, :].copy()
-            gt_inst = (
-                np.asarray(archive["gt_instance_mask"], dtype=np.int32)
-                if "gt_instance_mask" in archive
-                else np.zeros(stack.shape, dtype=np.int32)
-            )
-        dummy_mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
-        parts.append(
-            SyntheticPhantom(
-                stack=stack,
-                nominal_volume=nom_vol,
-                nominal_mesh=dummy_mesh,
-                gt_mask=gt_mask,
-                gt_instance_mask=gt_inst,
-                defects=[],
-            )
-        )
-    return parts
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1165,25 +637,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
 
-    cfg = load_config(args.config)
-    overrides: dict[str, Any] = {}
-    if args.backend is not None:
-        overrides.setdefault("runtime", {})["backend"] = args.backend
-    if args.size_buckets is not None:
-        overrides.setdefault("runtime", {})["size_buckets"] = list(args.size_buckets)
-    if args.slice_batch is not None:
-        overrides.setdefault("runtime", {})["slice_batch"] = int(args.slice_batch)
-    if args.backbone is not None:
-        overrides.setdefault("model", {})["backbone"] = args.backbone
-    if args.h1 is not None:
-        overrides.setdefault("prior", {})["H1"] = int(args.h1)
-    if args.mode is not None:
-        overrides.setdefault("prior", {})["mode"] = args.mode
-    if overrides:
-        merged = cfg.model_dump()
-        for sec, vals in overrides.items():
-            merged[sec].update(vals)
-        cfg = TwoTowerConfig.model_validate(merged)
+    cfg = with_overrides(
+        load_config(args.config),
+        runtime={"backend": args.backend, "size_buckets": args.size_buckets, "slice_batch": args.slice_batch},
+        model={"backbone": args.backbone},
+        prior={"H1": args.h1, "mode": args.mode},
+    )
 
     if args.synthetic or args.data_dir is None:
         parts = generate_phantom_dataset(

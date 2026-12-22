@@ -1,18 +1,12 @@
 from __future__ import annotations
 
-import contextlib
 import math
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-
-def _fp32_autocast_off(device: torch.device) -> contextlib.AbstractContextManager[None]:
-    """Disable autocast in a device-agnostic manner so L2 norm and SDPA run in fp32 (R-BE-3, R-BE-6)."""
-    if torch.amp.is_autocast_available(device.type):
-        return torch.autocast(device_type=device.type, enabled=False)
-    return contextlib.nullcontext()
+from twotower.backend.precision import fp32_autocast_off
 
 
 class GatedCrossAttention(nn.Module):
@@ -69,7 +63,7 @@ class GatedCrossAttention(nn.Module):
         """
         kv_in = self.ln_kv(x1)
         k_proj = self._heads(self.wk(kv_in + g1))
-        with _fp32_autocast_off(x1.device):
+        with fp32_autocast_off(x1.device):
             k = F.normalize(k_proj.float(), dim=-1)
         v = self._heads(self.wv(kv_in))
         return k, v
@@ -99,7 +93,7 @@ class GatedCrossAttention(nn.Module):
         safe_mask = torch.where(row_has_valid, kv_mask_bool, torch.ones_like(kv_mask_bool))
 
         q_proj = self._heads(self.wq(self.ln_q(x2) + g2))
-        with _fp32_autocast_off(x2.device):
+        with fp32_autocast_off(x2.device):
             q = F.normalize(q_proj.float(), dim=-1)
             tau = self.log_tau.float().exp().clamp(self.tau_min, self.tau_max)
             q = q / tau  # learned temperature; SDPA `scale` must be a Python float (R-BE-4)

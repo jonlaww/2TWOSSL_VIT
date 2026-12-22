@@ -13,25 +13,22 @@ from typing import Any
 import numpy as np
 import torch
 
-from twotower.backend.device import build_provenance, get_torch_device, select_device
-from twotower.backend.precision import autocast_context, resolve_dtype
-from twotower.config import TwoTowerConfig, load_config
-from twotower.data.intensity import (
-    apply_window_map,
-    iter_slice_batches,
-    pad_slice_batch,
-    pad_to_bucket,
-)
-from twotower.data.render_prior import extract_self_topology_volume, render_prior_views
-from twotower.data.schema import ViewSet
+from twotower.backend.device import build_provenance
+from twotower.backend.precision import autocast_context, module_param_dtype
+from twotower.backend.runtime import resolve_torch_runtime
+from twotower.config import TwoTowerConfig, load_config, with_overrides
+from twotower.data.dataset import assert_disjoint_parts, split_parts
+from twotower.data.render_prior import render_configured_prior
+from twotower.data.schema import ROI
 from twotower.data.synthetic import SyntheticPhantom, generate_phantom_dataset
-from twotower.metrics.detection import evaluate_3d_roi_detection, patch_auroc, recall_at_fpr
-from twotower.metrics.segmentation import compute_patch_soft_targets, dice_score
+from twotower.metrics.aggregate import mean_std
+from twotower.metrics.detection import evaluate_3d_roi_detection_by_part, patch_auroc, recall_at_fpr
+from twotower.metrics.segmentation import dice_score, patch_targets
 from twotower.model.backbone import FrozenDINOBackbone, backbone_license
-from twotower.model.tower1 import PriorFeatures, encode_tower1_macro, encode_tower1_matched
 from twotower.model.twotower import TwoTowerModel, combined_loss, make_cosine_warmup_scheduler
 from twotower.pipeline.stage1 import run_stage1
 from twotower.pipeline.stage2_grouping import group_3d_candidates, upsample_dense_maps
+from twotower.training.parts import iter_train_batches, prepare_part, set_seed
 
 logger = logging.getLogger("twotower.scripts.ablate")
 
@@ -42,68 +39,6 @@ CONTROL_CONDITIONS: tuple[str, ...] = (
     "wrong_part_tower1",
     "self_topology",
 )
-
-
-def _set_seed(seed: int) -> None:
-    s = int(seed)
-    random.seed(s)
-    np.random.seed(s)
-    torch.manual_seed(s)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(s)
-
-
-def _mean_std(values: Sequence[float]) -> dict[str, float]:
-    finite = [float(v) for v in values if math.isfinite(float(v))]
-    if not finite:
-        return {"mean": float("nan"), "std": float("nan")}
-    arr = np.asarray(finite, dtype=np.float64)
-    return {
-        "mean": float(np.mean(arr)),
-        "std": float(np.std(arr, ddof=0)),
-    }
-
-
-def _clone_config(cfg: TwoTowerConfig, **section_updates: dict[str, Any]) -> TwoTowerConfig:
-    dumped = cfg.model_dump()
-    for sec, vals in section_updates.items():
-        dumped[sec].update(vals)
-    return TwoTowerConfig.model_validate(dumped)
-
-
-def _split_parts(
-    parts: Sequence[SyntheticPhantom],
-    val_fraction: float = 0.25,
-    seed: int = 0,
-) -> tuple[list[SyntheticPhantom], list[SyntheticPhantom]]:
-    """Part-level train/val split with zero part_id overlap (R-TR-5)."""
-    grouped: dict[str, list[SyntheticPhantom]] = {}
-    for p in parts:
-        grouped.setdefault(p.stack.part_id, []).append(p)
-    unique_ids = sorted(grouped.keys())
-    if len(unique_ids) < 2:
-        raise ValueError(f"Ablation split requires at least 2 distinct part_ids, got {len(unique_ids)}.")
-
-    rng = random.Random(int(seed))
-    shuffled = list(unique_ids)
-    rng.shuffle(shuffled)
-    n_val = max(1, min(len(shuffled) - 1, round(len(shuffled) * val_fraction)))
-    val_ids = set(shuffled[:n_val])
-    train_ids = set(shuffled[n_val:])
-    assert train_ids.isdisjoint(val_ids)
-
-    train_parts = [p for p in parts if p.stack.part_id in train_ids]
-    val_parts = [p for p in parts if p.stack.part_id in val_ids]
-    return train_parts, val_parts
-
-
-def _pad_gt_mask(gt_mask: np.ndarray, bucket_size: int, num_classes: int) -> torch.Tensor:
-    arr = np.asarray(gt_mask, dtype=np.float32)
-    s, k_in, h, w = arr.shape
-    padded = np.zeros((s, num_classes, bucket_size, bucket_size), dtype=np.float32)
-    k_copy = min(k_in, num_classes)
-    padded[:, :k_copy, :h, :w] = arr[:, :k_copy, :h, :w]
-    return torch.from_numpy(padded)
 
 
 def _train_model_for_condition(
@@ -119,149 +54,19 @@ def _train_model_for_condition(
     backend: str,
 ) -> TwoTowerModel:
     """Train a TwoTowerModel (or No-Tower-1 head-only control with adapters={}) on `train_parts`."""
-    _set_seed(seed)
-    model = TwoTowerModel(
-        backbone=backbone,
-        inject_layers=cfg.model.inject_layers,
-        heads=cfg.model.heads,
-        tau_init=cfg.model.tau_init,
-        num_classes=cfg.model.num_classes,
-        use_tower1=use_tower1,
-        retrieval_layer=cfg.heads.retrieval_layer,
-    )
+    set_seed(seed)
+    model = TwoTowerModel.from_config(cfg, use_tower1=use_tower1, backbone=backbone)
     model.to(device)
     if not use_tower1:
         assert len(model.adapters) == 0, "R-AD-2: No-Tower-1 ablation must have adapters={}."
 
-    patch_size = backbone.patch_size
     slice_batch = cfg.runtime.slice_batch
-    first_param = next(backbone.parameters(), None)
-    param_dtype = first_param.dtype if first_param is not None else torch.float32
+    param_dtype = module_param_dtype(backbone)
+    prepared = [
+        prepare_part(part, model, cfg, device=device, dtype=dtype, backend=backend) for part in train_parts
+    ]
 
-    prepared: list[dict[str, Any]] = []
-    for phantom in train_parts:
-        stack = phantom.stack
-        live_mapped = apply_window_map(stack.values, cfg.intensity.windows, normalize_imagenet=True)
-        live_cpu = torch.from_numpy(np.ascontiguousarray(live_mapped, dtype=np.float32))
-        valid_cpu = torch.from_numpy(np.ascontiguousarray(stack.valid, dtype=np.bool_))
-        padded_live, padded_valid, _ = pad_to_bucket(
-            live_cpu,
-            valid_cpu,
-            cfg.runtime.size_buckets,
-            patch_size,
-        )
-        bucket_size = int(padded_live.shape[-1])
-        grid_hw = (bucket_size // patch_size, bucket_size // patch_size)
-        padded_gt = _pad_gt_mask(phantom.gt_mask, bucket_size, cfg.model.num_classes)
-        soft_targets = compute_patch_soft_targets(padded_gt, patch_size)
-        patch_valid = (
-            compute_patch_soft_targets(
-                padded_valid[:, None, :, :].to(torch.float32),
-                patch_size,
-            ).squeeze(-1)
-            > 0.0
-        )
-        z_all = torch.from_numpy(np.ascontiguousarray(stack.z, dtype=np.float32))
-
-        macro_prior: PriorFeatures | None = None
-        matched_batches: list[dict[str, Any] | None] = []
-        if use_tower1:
-            if cfg.prior.mode == "nominal":
-                view_set, matched_sections = render_prior_views(
-                    phantom.nominal_volume,
-                    stack,
-                    windows=cfg.intensity.windows,
-                    n_views=cfg.prior.n_views,
-                    view_kind=cfg.prior.view_kind,
-                    h1=cfg.prior.H1,
-                    include_matched_sections=True,
-                )
-            else:
-                self_vol = extract_self_topology_volume(stack, mu_nominal=cfg.prior.mu_nominal)
-                view_set, matched_sections = render_prior_views(
-                    self_vol,
-                    stack,
-                    windows=cfg.intensity.windows,
-                    n_views=cfg.prior.n_views,
-                    view_kind=cfg.prior.view_kind,
-                    h1=cfg.prior.H1,
-                    include_matched_sections=False,
-                )
-
-            with torch.no_grad(), autocast_context(backend, dtype):
-                macro_prior = encode_tower1_macro(
-                    backbone,
-                    view_set,
-                    model.inject_layers,
-                    cfg.model.R_max,
-                    device=device,
-                    dtype=dtype,
-                ).to(device="cpu", dtype=torch.float32)
-
-            padded_matched: torch.Tensor | None = None
-            if matched_sections is not None and cfg.prior.mode == "nominal":
-                m_cpu = torch.from_numpy(np.ascontiguousarray(matched_sections, dtype=np.float32))
-                padded_matched, _, _ = pad_to_bucket(
-                    m_cpu,
-                    valid_cpu,
-                    cfg.runtime.size_buckets,
-                    patch_size,
-                )
-
-            for b_idx, (_bl, _bv, n_real) in enumerate(iter_slice_batches(padded_live, padded_valid, slice_batch)):
-                start = b_idx * slice_batch
-                end = start + n_real
-                if padded_matched is not None:
-                    batch_z = torch.zeros((slice_batch,), dtype=torch.float32, device=device)
-                    batch_z[:n_real] = z_all[start:end].to(device=device)
-                    m_chunk, v_chunk, _ = pad_slice_batch(
-                        padded_matched[start:end],
-                        padded_valid[start:end],
-                        slice_batch,
-                    )
-                    with torch.no_grad(), autocast_context(backend, dtype):
-                        m_dict = encode_tower1_matched(
-                            backbone,
-                            m_chunk,
-                            batch_z,
-                            v_chunk,
-                            model.inject_layers,
-                            device=device,
-                            dtype=dtype,
-                        )
-                    matched_batches.append(
-                        {
-                            "matched_tokens": {
-                                lyr: tok.detach().to(device="cpu", dtype=torch.float32)
-                                for lyr, tok in m_dict["matched_tokens"].items()
-                            },
-                            "matched_geom": m_dict["matched_geom"].detach().to(device="cpu", dtype=torch.float32),
-                            "matched_view_types": m_dict["matched_view_types"].detach().to(device="cpu"),
-                            "matched_mask": m_dict["matched_mask"].detach().to(device="cpu"),
-                            "matched_retrieval_tokens": m_dict["matched_retrieval_tokens"].detach().to(
-                                device="cpu", dtype=torch.float32
-                            ),
-                        }
-                    )
-                else:
-                    matched_batches.append(None)
-
-        prepared.append(
-            {
-                "padded_live": padded_live,
-                "padded_valid": padded_valid,
-                "soft_targets": soft_targets,
-                "patch_valid": patch_valid,
-                "z_all": z_all,
-                "grid_hw": grid_hw,
-                "macro_prior": macro_prior,
-                "matched_batches": matched_batches,
-            }
-        )
-
-    steps_per_epoch = sum(
-        math.ceil(int(p["padded_live"].shape[0]) / slice_batch) for p in prepared
-    )
+    steps_per_epoch = sum(part.num_batches(slice_batch) for part in prepared)
     total_steps = max(1, epochs * steps_per_epoch)
     optimizer = model.make_optimizer(
         lr_adapter=cfg.train.lr_adapter,
@@ -278,77 +83,25 @@ def _train_model_for_condition(
     for epoch in range(epochs):
         order = list(range(len(prepared)))
         random.Random(seed + epoch * 313).shuffle(order)
-        for p_idx in order:
-            entry = prepared[p_idx]
-            padded_live = entry["padded_live"]
-            padded_valid = entry["padded_valid"]
-            soft_targets = entry["soft_targets"]
-            patch_valid = entry["patch_valid"]
-            z_all = entry["z_all"]
-            grid_hw = entry["grid_hw"]
-            macro_prior_cpu: PriorFeatures | None = entry["macro_prior"]
-            matched_batches = entry["matched_batches"]
-            macro_dev = (
-                macro_prior_cpu.to(device=device, dtype=param_dtype)
-                if macro_prior_cpu is not None
-                else None
-            )
-
-            for b_idx, (batch_live, _batch_valid, n_real) in enumerate(
-                iter_slice_batches(padded_live, padded_valid, slice_batch)
-            ):
-                start = b_idx * slice_batch
-                end = start + n_real
-                batch_z = torch.zeros((slice_batch,), dtype=torch.float32, device=device)
-                batch_z[:n_real] = z_all[start:end].to(device=device)
-                slice_valid = torch.zeros((slice_batch,), dtype=torch.bool, device=device)
-                slice_valid[:n_real] = True
-
-                num_patches = grid_hw[0] * grid_hw[1]
-                batch_soft = torch.zeros(
-                    (slice_batch, num_patches, cfg.model.num_classes),
-                    dtype=torch.float32,
-                    device=device,
-                )
-                batch_soft[:n_real] = soft_targets[start:end].to(device=device)
-                batch_cls_mask = torch.zeros((slice_batch, num_patches), dtype=torch.bool, device=device)
-                batch_cls_mask[:n_real] = patch_valid[start:end].to(device=device)
-
-                batch_prior: PriorFeatures | None = macro_dev
-                if macro_dev is not None and b_idx < len(matched_batches):
-                    m_cpu = matched_batches[b_idx]
-                    if m_cpu is not None:
-                        m_dev = {
-                            "matched_tokens": {
-                                lyr: tok.to(device=device, dtype=param_dtype)
-                                for lyr, tok in m_cpu["matched_tokens"].items()
-                            },
-                            "matched_geom": m_cpu["matched_geom"].to(device=device, dtype=torch.float32),
-                            "matched_view_types": m_cpu["matched_view_types"].to(device=device),
-                            "matched_mask": m_cpu["matched_mask"].to(device=device),
-                            "matched_retrieval_tokens": m_cpu["matched_retrieval_tokens"].to(
-                                device=device, dtype=param_dtype
-                            ),
-                        }
-                        batch_prior = macro_dev.with_matched(m_dev)
-
+        for part_idx in order:
+            part = prepared[part_idx]
+            for batch in iter_train_batches(part, model, slice_batch, device):
                 optimizer.zero_grad(set_to_none=True)
                 with autocast_context(backend, dtype):
                     outputs = model.forward_slices(
-                        live_imgs=batch_live.to(device=device, dtype=param_dtype),
-                        z_mm=batch_z,
-                        prior=batch_prior,
-                        retrieval_layer=cfg.heads.retrieval_layer,
+                        live_imgs=batch.live.to(device=device, dtype=param_dtype),
+                        z_mm=batch.z_mm,
+                        prior=batch.prior,
                         return_retrieval=False,
-                        grid_size=grid_hw,
-                        slice_valid=slice_valid,
+                        grid_size=part.padded.grid_hw,
+                        slice_valid=batch.slice_valid,
                     )
                     losses = combined_loss(
                         outputs["logits"],
-                        batch_soft,
+                        batch.soft_targets,
                         lambda_cls=cfg.train.lambda_cls,
                         lambda_ref=0.0,
-                        cls_mask=batch_cls_mask,
+                        cls_mask=batch.cls_mask,
                     )
                 losses["total"].backward()
                 optimizer.step()
@@ -371,13 +124,12 @@ def _evaluate_condition(
 ) -> dict[str, float]:
     """Evaluate one ablation condition on `val_parts`, recording accuracy & latency metrics."""
     patch_size = model.backbone.patch_size
-    eval_cfg = _clone_config(cfg, prior={"mode": prior_mode})
+    eval_cfg = with_overrides(cfg, prior={"mode": prior_mode})
 
     all_scores: list[np.ndarray] = []
     all_targets: list[np.ndarray] = []
     dices: list[float] = []
-    pred_rois_all = []
-    gt_entries_all: list[dict[str, Any]] = []
+    detections: list[tuple[list[ROI], list[dict[str, Any]]]] = []
 
     total_slices = 0
     total_stage1_s = 0.0
@@ -387,51 +139,26 @@ def _evaluate_condition(
         stack = phantom.stack
         total_slices += stack.num_slices
 
-        view_set: ViewSet | None = None
-        matched_sections: np.ndarray | None = None
-
         t_render0 = time.perf_counter()
+        view_set, matched_sections = None, None
         if model.use_tower1:
             if wrong_part_pool is not None:
                 # Choose a guaranteed different part_id for Wrong-Part-Tower-1 control (T-12, §6.4)
-                candidates = [p for p in wrong_part_pool if p.stack.part_id != phantom.stack.part_id]
+                candidates = [p for p in wrong_part_pool if p.stack.part_id != stack.part_id]
                 if not candidates:
                     raise ValueError(
                         "wrong_part_tower1 control requires at least one distinct part in wrong_part_pool."
                     )
                 donor = candidates[idx % len(candidates)]
-                donor_vol = donor.nominal_volume
-                include_matched = donor_vol.shape == stack.shape
-                view_set, matched_sections = render_prior_views(
-                    donor_vol,
-                    stack if include_matched else donor.stack,
-                    windows=eval_cfg.intensity.windows,
-                    n_views=eval_cfg.prior.n_views,
-                    view_kind=eval_cfg.prior.view_kind,
-                    h1=eval_cfg.prior.H1,
-                    include_matched_sections=include_matched,
-                )
-            elif prior_mode == "nominal":
-                view_set, matched_sections = render_prior_views(
-                    phantom.nominal_volume,
-                    stack,
-                    windows=eval_cfg.intensity.windows,
-                    n_views=eval_cfg.prior.n_views,
-                    view_kind=eval_cfg.prior.view_kind,
-                    h1=eval_cfg.prior.H1,
-                    include_matched_sections=True,
+                same_grid = donor.nominal_volume.shape == stack.shape
+                view_set, matched_sections = render_configured_prior(
+                    stack if same_grid else donor.stack,
+                    eval_cfg,
+                    donor.nominal_volume,
+                    include_matched_sections=same_grid,
                 )
             else:
-                self_vol = extract_self_topology_volume(stack, mu_nominal=eval_cfg.prior.mu_nominal)
-                view_set, matched_sections = render_prior_views(
-                    self_vol,
-                    stack,
-                    windows=eval_cfg.intensity.windows,
-                    n_views=eval_cfg.prior.n_views,
-                    view_kind=eval_cfg.prior.view_kind,
-                    h1=eval_cfg.prior.H1,
-                    include_matched_sections=False,
-                )
+                view_set, matched_sections = render_configured_prior(stack, eval_cfg, phantom.nominal_volume)
         total_render_s += time.perf_counter() - t_render0
 
         t_s1_0 = time.perf_counter()
@@ -448,21 +175,8 @@ def _evaluate_condition(
         total_stage1_s += time.perf_counter() - t_s1_0
 
         bucket_size = s1.bucket_size
-        valid_cpu = torch.from_numpy(np.ascontiguousarray(stack.valid, dtype=np.bool_))
-        _, padded_valid, _ = pad_to_bucket(
-            torch.zeros((stack.num_slices, 1, stack.height, stack.width), dtype=torch.float32),
-            valid_cpu,
-            eval_cfg.runtime.size_buckets,
-            patch_size,
-        )
-        padded_gt = _pad_gt_mask(phantom.gt_mask, bucket_size, eval_cfg.model.num_classes)
-        soft_targets = compute_patch_soft_targets(padded_gt, patch_size)
-        patch_valid = (
-            compute_patch_soft_targets(
-                padded_valid[:, None, :, :].to(torch.float32),
-                patch_size,
-            ).squeeze(-1)
-            > 0.0
+        soft_targets, patch_valid = patch_targets(
+            phantom.gt_mask, stack.valid, bucket_size, patch_size, eval_cfg.model.num_classes
         )
 
         probs_patch = torch.sigmoid(torch.from_numpy(s1.logits)).numpy()
@@ -493,24 +207,19 @@ def _evaluate_condition(
             retrieval_anomaly_threshold=eval_cfg.stage2.retrieval_anomaly_threshold,
             mode=prior_mode,
         )
-        pred_rois_all.extend(rois)
-        for d in phantom.defects:
-            gt_entries_all.append(
-                {
-                    "part_id": stack.part_id,
-                    "center_mm": d.center_mm,
-                    "radius_mm": d.radius_mm,
-                    "class_id": d.class_id,
-                }
+        detections.append(
+            (
+                rois,
+                [
+                    {"center_mm": d.center_mm, "radius_mm": d.radius_mm, "class_id": d.class_id}
+                    for d in phantom.defects
+                ],
             )
+        )
 
     flat_scores = np.concatenate(all_scores, axis=0)
     flat_targets = np.concatenate(all_targets, axis=0)
-    roi_metrics = evaluate_3d_roi_detection(
-        pred_rois_all,
-        gt_entries_all,
-        n_parts=len(val_parts),
-    )
+    roi_metrics = evaluate_3d_roi_detection_by_part(detections)
 
     ms_per_slice = (total_stage1_s * 1000.0) / max(1, total_slices)
     render_ms_per_part = (total_render_s * 1000.0) / max(1, len(val_parts))
@@ -530,7 +239,7 @@ def _aggregate_seed_metrics(runs: Sequence[dict[str, float]]) -> dict[str, dict[
     if not runs:
         return {}
     keys = list(runs[0].keys())
-    return {k: _mean_std([r[k] for r in runs]) for k in keys}
+    return {k: mean_std([r[k] for r in runs]) for k in keys}
 
 
 def _fmt_ms(stat: dict[str, float], digits: int = 4) -> str:
@@ -629,13 +338,11 @@ def run_ablations(
     """
     if train_parts is None or val_parts is None:
         all_parts = generate_phantom_dataset(n_parts=n_parts, seed=0, shape=shape)
-        tr_parts, va_parts = _split_parts(all_parts, val_fraction=val_fraction, seed=0)
+        tr_parts, va_parts = split_parts(all_parts, val_fraction=val_fraction, seed=0)
     else:
         tr_parts = list(train_parts)
         va_parts = list(val_parts)
-        tr_ids = {p.stack.part_id for p in tr_parts}
-        va_ids = {p.stack.part_id for p in va_parts}
-        assert tr_ids.isdisjoint(va_ids), f"Part-level split leakage: {tr_ids & va_ids}"
+        assert_disjoint_parts({p.stack.part_id for p in tr_parts}, {p.stack.part_id for p in va_parts})
 
     seed_list = [int(s) for s in (seeds if seeds is not None else cfg.train.seeds)]
     if not seed_list:
@@ -645,9 +352,9 @@ def run_ablations(
     if any(n < 0 for n in views_sweep):
         raise ValueError(f"All view counts in n_views_list must be >= 0, got {views_sweep}.")
 
-    exec_backend = select_device(prefer=backend or cfg.runtime.backend, task="train")
-    torch_device = get_torch_device(exec_backend)
-    dtype = resolve_dtype(exec_backend, prefer_dtype=cfg.runtime.dtype)
+    exec_backend, torch_device, dtype = resolve_torch_runtime(
+        backend or cfg.runtime.backend, cfg.runtime.dtype, task="train"
+    )
 
     bb = (
         reuse_backbone
@@ -667,8 +374,8 @@ def run_ablations(
 
     wrong_pool: list[SyntheticPhantom] = list(va_parts) if len(va_parts) >= 2 else list(tr_parts) + list(va_parts)
 
-    nominal_cfg = _clone_config(cfg, prior={"mode": "nominal"})
-    self_cfg = _clone_config(cfg, prior={"mode": "self"})
+    nominal_cfg = with_overrides(cfg, prior={"mode": "nominal"})
+    self_cfg = with_overrides(cfg, prior={"mode": "self"})
 
     control_runs: dict[str, list[dict[str, float]]] = {name: [] for name in CONTROL_CONDITIONS}
     sweep_runs: dict[int, list[dict[str, float]]] = {n: [] for n in views_sweep}
@@ -716,7 +423,7 @@ def run_ablations(
 
         # 3. View-Count Sweep N in n_views_list (evaluated with cached macro K/V & pruning enabled)
         for n_views in views_sweep:
-            sweep_cfg = _clone_config(nominal_cfg, prior={"n_views": n_views})
+            sweep_cfg = with_overrides(nominal_cfg, prior={"n_views": n_views})
             sweep_runs[n_views].append(
                 _evaluate_condition(
                     full_model,
@@ -862,20 +569,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
 
-    cfg = load_config(args.config)
-    overrides: dict[str, Any] = {}
-    if args.backend is not None:
-        overrides.setdefault("runtime", {})["backend"] = args.backend
-    if args.size_buckets is not None:
-        overrides.setdefault("runtime", {})["size_buckets"] = list(args.size_buckets)
-    if args.slice_batch is not None:
-        overrides.setdefault("runtime", {})["slice_batch"] = int(args.slice_batch)
-    if args.backbone is not None:
-        overrides.setdefault("model", {})["backbone"] = args.backbone
-    if args.h1 is not None:
-        overrides.setdefault("prior", {})["H1"] = int(args.h1)
-    if overrides:
-        cfg = _clone_config(cfg, **overrides)
+    cfg = with_overrides(
+        load_config(args.config),
+        runtime={"backend": args.backend, "size_buckets": args.size_buckets, "slice_batch": args.slice_batch},
+        model={"backbone": args.backbone},
+        prior={"H1": args.h1},
+    )
 
     return run_ablations(
         cfg=cfg,

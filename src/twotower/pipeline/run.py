@@ -5,22 +5,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import torch
 import trimesh
 
-from twotower.backend.device import (
-    build_provenance,
-    get_torch_device,
-    select_device,
-)
-from twotower.backend.precision import resolve_dtype
+from twotower.backend.device import build_provenance
+from twotower.backend.runtime import resolve_torch_runtime
 from twotower.config import TwoTowerConfig
 from twotower.data.registration import register_cad_to_scan
-from twotower.data.render_prior import (
-    extract_self_topology_volume,
-    render_prior_views,
-    voxelize_mesh_to_grid,
-)
+from twotower.data.render_prior import render_configured_prior, voxelize_mesh_to_grid
 from twotower.data.schema import (
     ROI,
     STATUS_COLLECT_DIFFERENT_DATA,
@@ -82,29 +73,6 @@ def _normalize_nominal_volume(nominal_volume: np.ndarray, stack: SliceStack) -> 
             f"nominal_volume must have shape {stack.shape} (or [S, 1, H2, W2]), got {arr.shape}."
         )
     return np.ascontiguousarray(arr, dtype=np.float32)
-
-
-def _resolve_pytorch_runtime(
-    prefer_backend: str | None,
-    prefer_dtype: str,
-) -> tuple[str, torch.device, torch.dtype]:
-    """Resolve backend, torch.device, and compute dtype using `twotower.backend` (R-BE-1..3)."""
-    selected = select_device(prefer=prefer_backend, task="infer")
-    try:
-        torch_device = get_torch_device(selected)
-        exec_backend = selected
-    except RuntimeError:
-        # PyTorch pipeline path requires a torch.device (e.g. if 'mlx' was auto-selected).
-        exec_backend = select_device(prefer=None, task="train")
-        torch_device = get_torch_device(exec_backend)
-        logger.warning(
-            "Selected inference backend '%s' does not provide a torch.device; "
-            "running PyTorch pipeline on '%s'.",
-            selected,
-            exec_backend,
-        )
-    dtype = resolve_dtype(exec_backend, prefer_dtype=prefer_dtype)
-    return exec_backend, torch_device, dtype
 
 
 def _build_part_status_record(
@@ -193,7 +161,7 @@ def run_pipeline(
     Returns:
         `PipelineResult` containing records, ROIs, dense maps, registration result, and provenance.
     """
-    exec_backend, torch_device, dtype = _resolve_pytorch_runtime(
+    exec_backend, torch_device, dtype = resolve_torch_runtime(
         prefer_backend=backend or cfg.runtime.backend,
         prefer_dtype=cfg.runtime.dtype,
     )
@@ -254,31 +222,10 @@ def run_pipeline(
             )
 
         if model.use_tower1 and prior_vol is not None:
-            view_set, matched_sections = render_prior_views(
-                prior_vol,
-                stack,
-                windows=cfg.intensity.windows,
-                n_views=cfg.prior.n_views,
-                view_kind=cfg.prior.view_kind,
-                h1=cfg.prior.H1,
-                include_matched_sections=True,
-            )
-    else:
-        # Self-Topology Mode (R-IN-5): extract outer envelope from scan, no matched sections.
-        if model.use_tower1:
-            prior_vol = extract_self_topology_volume(
-                stack,
-                mu_nominal=cfg.prior.mu_nominal,
-            )
-            view_set, matched_sections = render_prior_views(
-                prior_vol,
-                stack,
-                windows=cfg.intensity.windows,
-                n_views=cfg.prior.n_views,
-                view_kind=cfg.prior.view_kind,
-                h1=cfg.prior.H1,
-                include_matched_sections=False,
-            )
+            view_set, matched_sections = render_configured_prior(stack, cfg, prior_vol)
+    elif model.use_tower1:
+        # Self-Topology Mode (R-IN-5): outer envelope from the scan, no matched sections.
+        view_set, matched_sections = render_configured_prior(stack, cfg)
 
     # 2. Stage 1: Dual-Tower SSL encoding on accelerator/CPU.
     stage1_out = run_stage1(

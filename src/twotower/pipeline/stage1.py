@@ -6,14 +6,10 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from twotower.backend.precision import autocast_context
+from twotower.backend.precision import autocast_context, module_param_dtype
 from twotower.config import TwoTowerConfig
-from twotower.data.intensity import (
-    apply_window_map,
-    iter_slice_batches,
-    pad_slice_batch,
-    pad_to_bucket,
-)
+from twotower.data.batching import pad_matched_sections, pad_stack, slice_batch_metadata
+from twotower.data.intensity import apply_window_map, iter_slice_batches, pad_slice_batch
 from twotower.data.schema import SliceStack, ViewSet
 from twotower.model.tower1 import (
     PriorFeatures,
@@ -47,13 +43,6 @@ class Stage1Output:
     prior_n_foreground: int
 
 
-def _backbone_param_dtype(model: TwoTowerModel) -> torch.dtype:
-    first_param = next(model.backbone.parameters(), None)
-    if first_param is None:
-        return torch.float32
-    return first_param.dtype
-
-
 def _prepare_view_set_3ch(view_set: ViewSet, cfg: TwoTowerConfig) -> ViewSet:
     """Ensure `ViewSet.images` has 3 window-mapped channels before Tower 1 encoding."""
     if view_set.images.shape[1] == 3:
@@ -69,28 +58,6 @@ def _prepare_view_set_3ch(view_set: ViewSet, cfg: TwoTowerConfig) -> ViewSet:
         alpha=view_set.alpha,
         raw_images=view_set.raw_images if view_set.raw_images is not None else view_set.images,
     )
-
-
-def _prepare_matched_tensor(
-    matched_sections: np.ndarray,
-    stack: SliceStack,
-    cfg: TwoTowerConfig,
-) -> torch.Tensor:
-    """Validate and convert `matched_sections` into `[S, 3, H2, W2]` float32 CPU tensor."""
-    arr = np.asarray(matched_sections, dtype=np.float32)
-    num_slices, height, width = stack.shape
-    if arr.ndim != 4 or arr.shape[0] != num_slices or arr.shape[2:] != (height, width):
-        raise ValueError(
-            f"matched_sections must have shape [{num_slices}, 3|1, {height}, {width}], "
-            f"got {arr.shape}."
-        )
-    if arr.shape[1] == 1:
-        arr = apply_window_map(arr, cfg.intensity.windows, normalize_imagenet=True)
-    elif arr.shape[1] != 3:
-        raise ValueError(
-            f"matched_sections channel dim must be 3 (or 1 raw), got shape {arr.shape}."
-        )
-    return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
 
 
 def run_stage1(
@@ -134,26 +101,10 @@ def run_stage1(
     first_param = next(model.parameters(), None)
     if first_param is not None and first_param.device != torch_device:
         model.to(torch_device)
-    param_dtype = _backbone_param_dtype(model)
+    param_dtype = module_param_dtype(model.backbone)
 
-    # 1. Apply 3-window physical intensity map + ImageNet normalization (R-DT-4).
-    live_mapped = apply_window_map(
-        stack.values,
-        cfg.intensity.windows,
-        normalize_imagenet=True,
-    )
-    live_cpu = torch.from_numpy(np.ascontiguousarray(live_mapped, dtype=np.float32))
-    valid_cpu = torch.from_numpy(np.ascontiguousarray(stack.valid, dtype=np.bool_))
-
-    # 2. Pad live slices (and matched sections if present) to static size bucket (R-DT-3).
-    padded_live, padded_valid, orig_hw = pad_to_bucket(
-        live_cpu,
-        valid_cpu,
-        cfg.runtime.size_buckets,
-        patch_size,
-    )
-    bucket_size = int(padded_live.shape[-1])
-    grid_hw = (bucket_size // patch_size, bucket_size // patch_size)
+    # 1. Window-map live slices and pad them to a static size bucket (R-DT-3, R-DT-4).
+    padded = pad_stack(stack, cfg, patch_size)
 
     use_prior = bool(model.use_tower1 and view_set is not None)
     use_matched = bool(use_prior and matched_sections is not None and cfg.prior.mode == "nominal")
@@ -161,21 +112,13 @@ def run_stage1(
     padded_matched: torch.Tensor | None = None
     if use_matched:
         assert matched_sections is not None
-        matched_cpu = _prepare_matched_tensor(matched_sections, stack, cfg)
-        padded_matched, _, _ = pad_to_bucket(
-            matched_cpu,
-            valid_cpu,
-            cfg.runtime.size_buckets,
-            patch_size,
-        )
-
-    z_all = torch.from_numpy(np.ascontiguousarray(stack.z, dtype=np.float32))
+        padded_matched = pad_matched_sections(matched_sections, stack, cfg, patch_size)
 
     was_training = model.training
     model.eval()
     try:
         with torch.no_grad(), autocast_context(backend, dtype):
-            # 3. Run Tower 1 macro pass once per part and cache projected macro K/V (R-T1-2..5).
+            # 2. Run Tower 1 macro pass once per part and cache projected macro K/V (R-T1-2..5).
             prior_features: PriorFeatures | None = None
             base_provider: PriorKVProvider | None = None
             prior_n_foreground = 0
@@ -210,28 +153,25 @@ def run_stage1(
                     )
                     base_provider.precompute_macro_kv(model.inject_layers)
 
-            # 4. Iterate static micro-batches of slice_batch (D-3, R-DT-3).
+            # 3. Iterate static micro-batches of slice_batch (D-3, R-DT-3).
             logits_chunks: list[np.ndarray] = []
             retrieval_chunks: list[np.ndarray] = []
 
             for batch_idx, (batch_live, _batch_valid, n_real) in enumerate(
-                iter_slice_batches(padded_live, padded_valid, slice_batch)
+                iter_slice_batches(padded.live, padded.valid, slice_batch)
             ):
                 start = batch_idx * slice_batch
                 end = start + n_real
 
-                batch_z = torch.zeros((slice_batch,), dtype=torch.float32, device=torch_device)
-                batch_z[:n_real] = z_all[start:end].to(device=torch_device)
-
-                slice_valid = torch.zeros((slice_batch,), dtype=torch.bool, device=torch_device)
-                slice_valid[:n_real] = True
-
+                batch_z, slice_valid = slice_batch_metadata(
+                    padded.z, start, n_real, slice_batch, torch_device
+                )
                 live_dev = batch_live.to(device=torch_device, dtype=param_dtype)
 
                 batch_prior: PriorFeatures | PriorKVProvider | None
                 if use_matched and padded_matched is not None:
                     matched_chunk = padded_matched[start:end]
-                    valid_chunk = padded_valid[start:end]
+                    valid_chunk = padded.valid[start:end]
                     batch_matched, batch_matched_valid, _ = pad_slice_batch(
                         matched_chunk,
                         valid_chunk,
@@ -271,7 +211,7 @@ def run_stage1(
                     batch_prior,
                     retrieval_layer=cfg.heads.retrieval_layer,
                     return_retrieval=True,
-                    grid_size=grid_hw,
+                    grid_size=padded.grid_hw,
                     slice_valid=slice_valid,
                 )
 
@@ -292,9 +232,9 @@ def run_stage1(
     return Stage1Output(
         logits=logits_all,
         retrieval=retrieval_all,
-        grid_hw=grid_hw,
-        bucket_size=bucket_size,
-        orig_hw=orig_hw,
+        grid_hw=padded.grid_hw,
+        bucket_size=padded.bucket_size,
+        orig_hw=padded.orig_hw,
         prior_n_foreground=prior_n_foreground,
     )
 

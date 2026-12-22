@@ -75,8 +75,41 @@ def compute_patch_soft_targets(
     return pooled.flatten(2).transpose(1, 2).clamp(0.0, 1.0).contiguous()
 
 
+def pad_mask_to_bucket(mask: np.ndarray, bucket_size: int, num_classes: int | None = None) -> torch.Tensor:
+    """Zero-pad `[S, K, H, W]` to float32 `[S, num_classes or K, bucket_size, bucket_size]`."""
+    arr = np.asarray(mask, dtype=np.float32)
+    if arr.ndim != 4:
+        raise ValueError(f"mask must have shape [S, K, H, W], got {arr.shape}.")
+    num_slices, k_in, height, width = arr.shape
+    k_out = k_in if num_classes is None else num_classes
+    padded = np.zeros((num_slices, k_out, bucket_size, bucket_size), dtype=np.float32)
+    k_copy = min(k_in, k_out)
+    padded[:, :k_copy, :height, :width] = arr[:, :k_copy]
+    return torch.from_numpy(padded)
+
+
+def patch_targets(
+    gt_mask: np.ndarray,
+    valid: np.ndarray,
+    bucket_size: int,
+    patch_size: int,
+    num_classes: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(soft_targets [S, M, K], patch_valid [S, M])` for unpadded `gt_mask` and `valid`.
+
+    A patch is valid when it covers at least one valid pixel.
+    """
+    soft = compute_patch_soft_targets(pad_mask_to_bucket(gt_mask, bucket_size, num_classes), patch_size)
+    coverage = compute_patch_soft_targets(
+        pad_mask_to_bucket(np.asarray(valid)[:, None], bucket_size), patch_size
+    )
+    return soft, coverage.squeeze(-1) > 0.0
+
+
 __all__ = [
     "compute_patch_soft_targets",
     "dice_score",
     "iou_score",
+    "pad_mask_to_bucket",
+    "patch_targets",
 ]

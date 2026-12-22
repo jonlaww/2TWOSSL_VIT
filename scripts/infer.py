@@ -8,15 +8,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 import trimesh
-from safetensors.torch import load_file as safetensors_load_file
 
-from twotower.config import TwoTowerConfig, load_config
+from twotower.config import TwoTowerConfig, load_config, with_overrides
 from twotower.data.path_a import load_path_a_file
 from twotower.data.path_b import load_sequence_path_b
 from twotower.data.schema import SliceStack
 from twotower.model.backbone import check_commercial_license
+from twotower.model.checkpoint import load_checkpoint
 from twotower.model.twotower import TwoTowerModel
 from twotower.pipeline.run import PipelineResult, run_pipeline
 
@@ -145,28 +144,6 @@ def load_mesh(mesh_path: str | Path) -> trimesh.Trimesh:
     return loaded
 
 
-def load_weights(model: TwoTowerModel, weights_path: str | Path) -> None:
-    """Load trained adapter/head/refiner weights from `.safetensors` or `.pt`."""
-    path = Path(weights_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Weights file not found: {path}")
-    suffix = path.suffix.lower()
-    if suffix == ".safetensors":
-        state_dict = safetensors_load_file(str(path), device="cpu")
-    elif suffix in (".pt", ".pth"):
-        loaded = torch.load(str(path), map_location="cpu", weights_only=True)
-        state_dict = loaded["state_dict"] if isinstance(loaded, dict) and "state_dict" in loaded else loaded
-    else:
-        raise ValueError(f"Unsupported weights format {suffix!r}; expected '.safetensors' or '.pt'.")
-    missing, unexpected = model.load_state_dict(state_dict, strict=False)
-    logger.info(
-        "Loaded weights from %s (missing=%d, unexpected=%d)",
-        path,
-        len(missing),
-        len(unexpected),
-    )
-
-
 def run_inference(
     cfg: TwoTowerConfig,
     *,
@@ -192,11 +169,7 @@ def run_inference(
     Raises `PermissionError` before model loading if `commercial=True` is combined with
     a DINOv3 backbone and `cfg.legal.dinov3_reviewed` is False (R-BB-4).
     """
-    resolved_cfg = cfg
-    if mode is not None and mode != cfg.prior.mode:
-        dumped = cfg.model_dump()
-        dumped["prior"]["mode"] = mode
-        resolved_cfg = TwoTowerConfig.model_validate(dumped)
+    resolved_cfg = with_overrides(cfg, prior={"mode": mode})
 
     # R-BB-4: Enforce commercial license gate up front before any backbone instantiation.
     check_commercial_license(
@@ -223,7 +196,7 @@ def run_inference(
             commercial=commercial,
         )
         if weights_path is not None:
-            load_weights(model, weights_path)
+            load_checkpoint(model, weights_path)
 
     result = run_pipeline(
         stack=stack,
@@ -304,19 +277,12 @@ def main(argv: Sequence[str] | None = None) -> PipelineResult:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
 
-    cfg = load_config(args.config)
-    overrides: dict[str, Any] = {}
-    if args.backbone is not None:
-        overrides.setdefault("model", {})["backbone"] = args.backbone
-    if args.h1 is not None:
-        overrides.setdefault("prior", {})["H1"] = int(args.h1)
-    if args.size_buckets is not None:
-        overrides.setdefault("runtime", {})["size_buckets"] = list(args.size_buckets)
-    if overrides:
-        dumped = cfg.model_dump()
-        for sec, vals in overrides.items():
-            dumped[sec].update(vals)
-        cfg = TwoTowerConfig.model_validate(dumped)
+    cfg = with_overrides(
+        load_config(args.config),
+        runtime={"size_buckets": args.size_buckets},
+        model={"backbone": args.backbone},
+        prior={"H1": args.h1},
+    )
 
     return run_inference(
         cfg=cfg,
